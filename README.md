@@ -27,13 +27,44 @@ The crate is `cai-s` (library plus the `cais` binary). It depends on
 lands; the shared `state.lock`, cache schema and `observe_with_hooks`
 are the contract with matching and observation.
 
+## CLI
+
+Global flag: `--state-dir <PATH>` (default: `$XDG_STATE_HOME/cai`, then
+`$HOME/.local/state/cai`).
+
+`cais slot take` takes declared pool values as flags; resolving them
+from `a/` is the caller's job until slice 03 (this keeps `cais` free of
+a catalog dependency on `cai-m`).
+
+```sh
+cais [--state-dir <PATH>] slot take \
+  --pool <POOL> --units <UNITS> --holder <HOLDER> \
+  --capacity <N> --protected-reserve <N> --max-age-secs <SECS> \
+  --unmetered[=true|false] [--pid <PID>] [--json]
+
+cais [--state-dir <PATH>] slot release \
+  (--id <ID> | --pool <POOL> --holder <HOLDER>) [--json]
+
+cais [--state-dir <PATH>] slot list [--pool <POOL>] [--json]
+```
+
+Output formats:
+
+- `slot take`: `granted <id> on <pool> (<units> units, holder <holder>, pid <pid>)` (or pretty JSON of the `Reservation`); on refusal prints `cais: <reason>` to stderr (or `{"granted":false,"reason":...}` JSON on stdout) and exits `1`.
+- `slot release`: `released` / `not found` (JSON `{"id": ..., "released": bool}`), or `released <n> slot(s)` (JSON `{"pool": ..., "holder": ..., "released": [...]}`).
+- `slot list`: `pool  units  holder  pid` table or `no active slots` (JSON array of `{pool, units, holder, pid, harness_pgid?, acquired_at}`).
+
+Exit codes: `0` on success, `1` on slot refusal, `2` on usage or runtime
+errors (including missing declared pool flags on `slot take` or
+incomplete `slot release` arguments).
+
 ## Not here
 
 | Item | Where it belongs |
 |---|---|
 | Deployment settings | the server repository, `configs/ai.nix` |
 | Building on deploy | Never: `nixai` deploys the published release and never compiles |
-| Full `cais slot` CLI surface | a later slice; this crate ships the library and a `--version` stub |
+| Resolving pool declarations from `a/` | the caller (`cai` root), which passes declared values to `cais slot take` |
 
 Settings stay in infra `configs/ai.nix`; `nixai` deploys the published
 release and never compiles.
