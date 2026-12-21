@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
-use cai_s::{HolderProcess, Ledger, Reservation, TakeOutcome, TakeRequest};
+use cais::{HolderProcess, Ledger, Reservation, TakeOutcome, TakeRequest};
 use clap::{Parser, Subcommand};
 
 /// Slots CLI: atomic reservation ledger over declared quota pools.
@@ -151,7 +151,7 @@ fn print_table(header: &[&str], rows: &[Vec<String>]) {
 }
 
 fn run_cli(cli: Cli) -> Result<ExitCode> {
-    let state_dir = cai_s::default_state_dir(cli.state_dir.as_deref());
+    let state_dir = cais::default_state_dir(cli.state_dir.as_deref());
     let ledger = Ledger::new(state_dir);
 
     match cli.command {

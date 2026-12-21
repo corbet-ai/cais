@@ -1,4 +1,4 @@
-//! `cai-s`: atomic reservation ledger and observation settlement under one shared state lock.
+//! `cais`: atomic reservation ledger and observation settlement under one shared state lock.
 //!
 //! Guarantees no double-spend across threads or OS processes via ONE exclusive OS file lock on
 //! `<state_dir>/state.lock` guarding BOTH `observe-cache.json` and `slots.json`:
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use cai_o::{
+use caio::{
     CacheFile, ObservationSnapshot, ObservationStatus, PoolObservation, PoolTarget, StateLock,
     binding_left, cached_pool_from_observation,
 };
@@ -216,7 +216,7 @@ impl Reservation {
 /// Minimum remaining percent required on a specific meter for a reservation to be granted.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PoolFloor {
-    pub meter: cai_o::MeterKind,
+    pub meter: caio::MeterKind,
     pub min_percent: f64,
 }
 
@@ -298,7 +298,7 @@ pub struct PoolReservationState {
 #[derive(Debug, Clone, Default)]
 pub struct LedgerSnapshot {
     reservations: Vec<Reservation>,
-    exhausted_offers: HashMap<String, cai_o::ExhaustedOffer>,
+    exhausted_offers: HashMap<String, caio::ExhaustedOffer>,
 }
 
 impl LedgerSnapshot {
@@ -318,7 +318,7 @@ impl LedgerSnapshot {
     }
 
     /// Active exhaustion record for `offer_key` at `now`, if not yet expired.
-    pub fn offer_exhausted(&self, offer_key: &str, now: u64) -> Option<&cai_o::ExhaustedOffer> {
+    pub fn offer_exhausted(&self, offer_key: &str, now: u64) -> Option<&caio::ExhaustedOffer> {
         let ex = self.exhausted_offers.get(offer_key)?;
         (now < ex.until_epoch).then_some(ex)
     }
@@ -370,11 +370,11 @@ pub enum SlotError {
     OfferExhausted {
         offer_key: String,
         until_epoch: u64,
-        reason: cai_o::ErrorKind,
+        reason: caio::ErrorKind,
     },
     BelowFloor {
         pool: String,
-        meter: cai_o::MeterKind,
+        meter: caio::MeterKind,
         left: f64,
         min_percent: f64,
     },
@@ -422,7 +422,7 @@ impl fmt::Display for SlotError {
             } => write!(
                 f,
                 "refused slot: offer {offer_key} exhausted ({reason}) until {}",
-                cai_o::time::format_rfc3339(*until_epoch)
+                caio::time::format_rfc3339(*until_epoch)
             ),
             SlotError::BelowFloor {
                 pool,
@@ -463,7 +463,7 @@ struct LedgerFile {
 
 /// File-locked reservation ledger and settlement coordinator rooted at `state_dir`.
 ///
-/// Shares `<state_dir>/state.lock` with `cai-o` so observation cache reads/writes and slot
+/// Shares `<state_dir>/state.lock` with `caio` so observation cache reads/writes and slot
 /// reservations execute under one lock.
 #[derive(Debug, Clone)]
 pub struct Ledger {
@@ -513,7 +513,7 @@ impl Ledger {
             return Ok(false);
         }
 
-        cache.schema_version = cai_o::CACHE_SCHEMA_VERSION;
+        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
         for pool in &dead_pools {
             cache.mark_unknown(pool, now);
         }
@@ -740,7 +740,7 @@ impl Ledger {
         timeout_override: Option<u64>,
         repo_root: Option<&Path>,
     ) -> Result<ObservationSnapshot> {
-        cai_o::observe_with_hooks(
+        caio::observe_with_hooks(
             targets,
             &self.state_dir,
             |_| max_age_secs,
@@ -766,7 +766,7 @@ impl Ledger {
         repo_root: Option<&Path>,
     ) -> Result<ObservationSnapshot> {
         let want: HashSet<String> = consumed_pools.iter().map(|s| (*s).to_owned()).collect();
-        cai_o::observe_with_hooks(
+        caio::observe_with_hooks(
             targets,
             &self.state_dir,
             |t| {
@@ -791,14 +791,14 @@ impl Ledger {
         offer_key: &str,
         until_epoch: u64,
         now: u64,
-        reason: cai_o::ErrorKind,
+        reason: caio::ErrorKind,
     ) -> Result<()> {
         if offer_key.trim().is_empty() {
             return Ok(());
         }
         let lock = StateLock::acquire(&self.state_dir)?;
         let mut cache = lock.load_cache()?;
-        cache.schema_version = cai_o::CACHE_SCHEMA_VERSION;
+        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
         cache.prune_expired_exhaustions(now);
         cache.mark_offer_exhausted(offer_key.to_owned(), until_epoch, now, reason);
         lock.save_cache(&cache)?;
@@ -813,7 +813,7 @@ impl Ledger {
         }
         let lock = StateLock::acquire(&self.state_dir)?;
         let mut cache = lock.load_cache()?;
-        cache.schema_version = cai_o::CACHE_SCHEMA_VERSION;
+        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
         self.reap_dead_with_cache(&lock, &mut cache)?;
         for obs in observations {
             cache.publish_entry(obs.pool.clone(), cached_pool_from_observation(obs));
@@ -834,7 +834,7 @@ impl Ledger {
     ) -> Result<()> {
         let lock = StateLock::acquire(&self.state_dir)?;
         let mut cache = lock.load_cache()?;
-        cache.schema_version = cai_o::CACHE_SCHEMA_VERSION;
+        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
         let mut slots = load_file(&self.data_path())?;
         let now = now_secs();
         self.reap_dead_locked(&lock, &mut cache, &mut slots, now)?;
@@ -875,7 +875,7 @@ impl Ledger {
     ) -> Result<()> {
         let lock = StateLock::acquire(&self.state_dir)?;
         let mut cache = lock.load_cache()?;
-        cache.schema_version = cai_o::CACHE_SCHEMA_VERSION;
+        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
         let mut slots = load_file(&self.data_path())?;
         let now = now_secs();
         self.reap_dead_locked(&lock, &mut cache, &mut slots, now)?;
@@ -1131,7 +1131,7 @@ impl Ledger {
         }
 
         let mut cache = lock.load_cache()?;
-        cache.schema_version = cai_o::CACHE_SCHEMA_VERSION;
+        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
         for pool in &unknown_pools {
             cache.mark_unknown(pool, now);
         }
@@ -1178,7 +1178,7 @@ impl Ledger {
 
         if !unknown_pools.is_empty() {
             let mut cache = lock.load_cache()?;
-            cache.schema_version = cai_o::CACHE_SCHEMA_VERSION;
+            cache.schema_version = caio::CACHE_SCHEMA_VERSION;
             for p in &unknown_pools {
                 cache.mark_unknown(p, now);
             }
@@ -1269,7 +1269,7 @@ fn check_floors_from_cache(
     reqs: &[TakeRequest],
     cache: &CacheFile,
 ) -> std::result::Result<(), SlotError> {
-    let mut checked: Vec<(cai_o::MeterKind, u64)> = Vec::new();
+    let mut checked: Vec<(caio::MeterKind, u64)> = Vec::new();
     for req in reqs {
         for floor in &req.floors {
             let key = (floor.meter, floor.min_percent.to_bits());
@@ -1513,7 +1513,7 @@ fn save_file_atomic(path: &Path, data: &LedgerFile) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cai_o::{CachedPool, ObserverConfig, ObserverKind, ParsedWindow};
+    use caio::{CachedPool, ObserverConfig, ObserverKind, ParsedWindow};
     use std::process::Command;
     use std::sync::{Arc, Barrier, mpsc};
     use std::thread;
@@ -1826,7 +1826,7 @@ mod tests {
             "dead unsettled holder must make pool unknown until next observation, got {after_crash:?}"
         );
         assert!(ledger.list(Some("crash-pool")).unwrap().is_empty());
-        let cached = cai_o::read_cached_pool(&state, "crash-pool", now_secs())
+        let cached = caio::read_cached_pool(&state, "crash-pool", now_secs())
             .unwrap()
             .expect("unknown marker must be persisted");
         assert_eq!(cached.status, ObservationStatus::Error);
@@ -1885,7 +1885,7 @@ mod tests {
         let state_t2 = state.clone();
         let taker2 = thread::spawn(move || {
             // Taker 2 observes 26.0 BEFORE acquiring the lock.
-            let pre_lock = cai_o::read_cached_pool(&state_t2, "p", now_secs())
+            let pre_lock = caio::read_cached_pool(&state_t2, "p", now_secs())
                 .unwrap()
                 .unwrap();
             assert_eq!(pre_lock.left, Some(26.0));
@@ -1919,7 +1919,7 @@ mod tests {
             protected_reserve: 25.0,
             left: Some(25.0),
             resets_at: None,
-            observed_at: cai_o::time::format_rfc3339(now_secs()),
+            observed_at: caio::time::format_rfc3339(now_secs()),
             age_secs: 0,
             source: "agy-usage".into(),
             status: ObservationStatus::Ok,
@@ -1959,7 +1959,7 @@ mod tests {
         };
 
         // Replace observe-cache.json with a directory so writing observe-cache.json fails!
-        let cache_file = cai_o::cache_path(&state);
+        let cache_file = caio::cache_path(&state);
         fs::remove_file(&cache_file).unwrap();
         fs::create_dir(&cache_file).unwrap();
 
@@ -2006,7 +2006,7 @@ mod tests {
         // Explicit release by id marks pool unknown and removes reservation.
         assert!(ledger.release_by_id(&res1.id).unwrap());
         assert!(ledger.list(Some("p")).unwrap().is_empty());
-        let cached = cai_o::read_cached_pool(&state, "p", now_secs())
+        let cached = caio::read_cached_pool(&state, "p", now_secs())
             .unwrap()
             .expect("unknown marker must be written");
         assert_eq!(cached.status, ObservationStatus::Error);
@@ -2021,7 +2021,7 @@ mod tests {
         let TakeOutcome::Granted(res_fail) = ledger.take(&req("p-fail", 5.0, "w")).unwrap() else {
             panic!("expected grant");
         };
-        let cache_file = cai_o::cache_path(&state);
+        let cache_file = caio::cache_path(&state);
         fs::remove_file(&cache_file).unwrap();
         fs::create_dir(&cache_file).unwrap();
         assert!(ledger.release_by_id(&res_fail.id).is_err());
@@ -2046,7 +2046,7 @@ mod tests {
 
         let released = ledger.release_by_holder("p-dead", "dead-holder").unwrap();
         assert_eq!(released, vec![res_dead.id]);
-        let cached_dead = cai_o::read_cached_pool(&state, "p-dead", now_secs())
+        let cached_dead = caio::read_cached_pool(&state, "p-dead", now_secs())
             .unwrap()
             .expect("unknown marker must be written");
         assert_eq!(cached_dead.status, ObservationStatus::Error);
@@ -2114,7 +2114,7 @@ mod tests {
             TakeOutcome::Refused(SlotError::UnknownCapacity { .. })
         ));
         assert!(ledger.list(Some("p")).unwrap().is_empty());
-        let cached = cai_o::read_cached_pool(&state, "p", now_secs())
+        let cached = caio::read_cached_pool(&state, "p", now_secs())
             .unwrap()
             .expect("unknown marker must be persisted");
         assert_eq!(cached.status, ObservationStatus::Error);
@@ -2365,7 +2365,7 @@ mod tests {
         }
 
         assert!(ledger.list(Some("acc/shared")).unwrap().is_empty());
-        let cached = cai_o::read_cached_pool(&state, "acc/shared", now_secs())
+        let cached = caio::read_cached_pool(&state, "acc/shared", now_secs())
             .unwrap()
             .expect("cached pool must exist");
         assert_eq!(
@@ -2463,7 +2463,7 @@ mod tests {
             "settle_refresh poisoned cache on seq conflict: {settle_snap:?}"
         );
         assert!(ledger.list(Some("acc/shared")).unwrap().is_empty());
-        let cached = cai_o::read_cached_pool(&state, "acc/shared", now_secs())
+        let cached = caio::read_cached_pool(&state, "acc/shared", now_secs())
             .unwrap()
             .expect("cached pool must exist");
         assert_eq!(

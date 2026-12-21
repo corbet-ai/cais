@@ -1,6 +1,6 @@
 # `cais` State Files and `slots.json` Schema
 
-This document describes the on-disk reservation ledger format (`<state_dir>/slots.json`), its shared-lock relationship with `cai-o`'s observation cache (`<state_dir>/observe-cache.json`), the holder-liveness and reaping rules, and the settlement atomicity contract implemented by `cai-s` (`src/lib.rs`).
+This document describes the on-disk reservation ledger format (`<state_dir>/slots.json`), its shared-lock relationship with `caio`'s observation cache (`<state_dir>/observe-cache.json`), the holder-liveness and reaping rules, and the settlement atomicity contract implemented by `cais` (`src/lib.rs`).
 
 One exclusive OS file lock on `<state_dir>/state.lock` guards both `observe-cache.json` and `slots.json`, preventing double-spend across threads and OS processes.
 
@@ -10,10 +10,10 @@ All state files live under `<state_dir>`:
 
 | File | Owner | Role |
 |---|---|---|
-| `slots.json` | `cai-s` | Active slot reservations (`LedgerFile`, `Ledger::data_path` in `src/lib.rs`). Written atomically via `.slots.json.tmp.<pid>.<unix_secs>.<seq>` (Unix mode `0o600`, `sync_all()`, then `rename`). |
-| `observe-cache.json` | `cai-o` | Cached pool observations and active offer exhaustions (`CACHE_SCHEMA_VERSION = 2` in `cai-o`). `cai-s` reads it under `state.lock` for admission and read-only snapshots, sets `cache.schema_version = cai_o::CACHE_SCHEMA_VERSION` on every cache write, and persists it via `StateLock::save_cache`. |
-| `state.lock` | `cai-o` (shared) | Single exclusive OS file lock (`cai_o::StateLock`, `STATE_LOCK_FILE = "state.lock"`) guarding both `observe-cache.json` and `slots.json`. |
-| `locks/settle-<fnv1a64_hex(pool)>.lock` | `cai-o` (shared) | Per-pool settlement locks acquired by `cai_o::observe_with_hooks` (invoked by `settle_refresh`) in canonical sorted pool order strictly before `state.lock`. Serializes concurrent live settlements on the same pool while leaving `state.lock` free during observer I/O. |
+| `slots.json` | `cais` | Active slot reservations (`LedgerFile`, `Ledger::data_path` in `src/lib.rs`). Written atomically via `.slots.json.tmp.<pid>.<unix_secs>.<seq>` (Unix mode `0o600`, `sync_all()`, then `rename`). |
+| `observe-cache.json` | `caio` | Cached pool observations and active offer exhaustions (`CACHE_SCHEMA_VERSION = 2` in `caio`). `cais` reads it under `state.lock` for admission and read-only snapshots, sets `cache.schema_version = caio::CACHE_SCHEMA_VERSION` on every cache write, and persists it via `StateLock::save_cache`. |
+| `state.lock` | `caio` (shared) | Single exclusive OS file lock (`caio::StateLock`, `STATE_LOCK_FILE = "state.lock"`) guarding both `observe-cache.json` and `slots.json`. |
+| `locks/settle-<fnv1a64_hex(pool)>.lock` | `caio` (shared) | Per-pool settlement locks acquired by `caio::observe_with_hooks` (invoked by `settle_refresh`) in canonical sorted pool order strictly before `state.lock`. Serializes concurrent live settlements on the same pool while leaving `state.lock` free during observer I/O. |
 
 ### State directory resolution
 
@@ -94,7 +94,7 @@ Every settlement (including explicit release and dead-holder reaping) executes u
 
 ### Library caller lifecycle
 
-`cai-s` does not provide a `Drop`-based guard struct. Library callers hold the returned `Reservation` IDs (calling `attach_harness_pgid` if spawning a harness process group) and settle on every normal or error exit path via `settle_refresh`, `settle_observations`, `settle_unknown`, or `release_by_id`. On an abrupt crash without settlement, the reservation remains active until both holder process and `harness_pgid` exit, after which the next mutating ledger call reaps it and marks its pool(s) unknown.
+`cais` does not provide a `Drop`-based guard struct. Library callers hold the returned `Reservation` IDs (calling `attach_harness_pgid` if spawning a harness process group) and settle on every normal or error exit path via `settle_refresh`, `settle_observations`, `settle_unknown`, or `release_by_id`. On an abrupt crash without settlement, the reservation remains active until both holder process and `harness_pgid` exit, after which the next mutating ledger call reaps it and marks its pool(s) unknown.
 
 ### Public `Ledger` surface
 
@@ -102,7 +102,7 @@ Every settlement (including explicit release and dead-holder reaping) executes u
 |---|---|
 | `take`, `take_with_clock`, `take_many`, `take_many_with_clock` | Atomic admission under `state.lock` (single-pool or all-or-nothing multi-pool). |
 | `attach_harness_pgid` | Record a spawned harness process group (`1 < pgid <= i32::MAX`) on reservation IDs under `state.lock`. |
-| `observe_all` | Observe targets via `cai_o::observe_with_hooks`, reaping dead holders first. |
+| `observe_all` | Observe targets via `caio::observe_with_hooks`, reaping dead holders first. |
 | `settle_refresh` | Run live observers outside `state.lock` while reservations stay active, serialized per consumed pool by `locks/settle-*.lock`; retry up to 4 times on concurrent `seq` conflict before falling back to `mark_unknown`; write `observe-cache.json`; release `reservation_ids` only if the cache write succeeded. |
 | `mark_offer_exhausted` | Mark an `offer_key` exhausted in `observe-cache.json` under `state.lock`, pruning expired exhaustions. |
 | `publish_observations` | Reap dead holders and publish caller-supplied observations to `observe-cache.json` under `state.lock`. |
@@ -120,5 +120,5 @@ Every settlement (including explicit release and dead-holder reaping) executes u
 
 - `slots.json` has **no `schema_version` field** today (verified in `LedgerFile`, `load_file`, and `save_file_atomic` in `src/lib.rs`). Neither `LedgerFile` nor `Reservation` uses `#[serde(deny_unknown_fields)]`.
 - Any breaking format change (renaming or removing fields, or changing field types) requires introducing a version field first.
-- Compatibility with any external readers outside `cai-s` that parse `slots.json` directly is **not verified** here (only `cai-s` and its pinned `cai-o` dependency were inspected).
-- `observe-cache.json` carries `schema_version` owned by `cai-o` (currently `CACHE_SCHEMA_VERSION = 2`). On load, versions `< 2` are discarded and never migrated; versions `> 2` or missing `schema_version` fail closed. `cai-s` sets `schema_version = CACHE_SCHEMA_VERSION` on every cache write.
+- Compatibility with any external readers outside `cais` that parse `slots.json` directly is **not verified** here (only `cais` and its pinned `caio` dependency were inspected).
+- `observe-cache.json` carries `schema_version` owned by `caio` (currently `CACHE_SCHEMA_VERSION = 2`). On load, versions `< 2` are discarded and never migrated; versions `> 2` or missing `schema_version` fail closed. `cais` sets `schema_version = CACHE_SCHEMA_VERSION` on every cache write.

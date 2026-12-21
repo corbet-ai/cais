@@ -22,8 +22,8 @@ Settlement publishes the refreshed balance or marks the pool unknown
 before releasing, in one step under `state.lock`; if neither can be
 written, the reservation stays and an error is returned.
 
-The crate is `cai-s` (library plus the `cais` binary). It depends on
-`cai-o` pinned by `rev` to `corbet-ai/caio` and on nothing in
+The crate is `cais` (library plus the `cais` binary). It depends on
+`caio` pinned by `rev` to `corbet-ai/caio` and on nothing in
 `corbet-ai/cai`; the shared `state.lock`, cache schema and
 `observe_with_hooks` are the contract with matching and observation.
 
@@ -32,8 +32,8 @@ The crate is `cai-s` (library plus the `cais` binary). It depends on
 See [SCHEMA.md](SCHEMA.md) for the `slots.json` format, `Reservation`
 fields, liveness/reaping rules, and settlement atomicity contract. One
 exclusive OS lock (`<state_dir>/state.lock`) guards both `slots.json`
-(owned by `cai-s`, unversioned) and `observe-cache.json` (owned by
-`cai-o`, schema v2).
+(owned by `cais`, unversioned) and `observe-cache.json` (owned by
+`caio`, schema v2).
 
 ## CLI
 
