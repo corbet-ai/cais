@@ -27,6 +27,14 @@ The crate is `cai-s` (library plus the `cais` binary). It depends on
 lands; the shared `state.lock`, cache schema and `observe_with_hooks`
 are the contract with matching and observation.
 
+### State files and schema
+
+See [SCHEMA.md](SCHEMA.md) for the `slots.json` format, `Reservation`
+fields, liveness/reaping rules, and settlement atomicity contract. One
+exclusive OS lock (`<state_dir>/state.lock`) guards both `slots.json`
+(owned by `cai-s`, unversioned) and `observe-cache.json` (owned by
+`cai-o`, schema v2).
+
 ## CLI
 
 Global flag: `--state-dir <PATH>` (default: `$XDG_STATE_HOME/cai`, then
