@@ -23,9 +23,9 @@ before releasing, in one step under `state.lock`; if neither can be
 written, the reservation stays and an error is returned.
 
 The crate is `cai-s` (library plus the `cais` binary). It depends on
-`cai-o` pinned by `rev` to `corbet-ai/cai` until `corbet-ai/caio`
-lands; the shared `state.lock`, cache schema and `observe_with_hooks`
-are the contract with matching and observation.
+`cai-o` pinned by `rev` to `corbet-ai/caio` and on nothing in
+`corbet-ai/cai`; the shared `state.lock`, cache schema and
+`observe_with_hooks` are the contract with matching and observation.
 
 ### State files and schema
 
