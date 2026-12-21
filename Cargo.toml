@@ -1,0 +1,26 @@
+[package]
+name = "cai-s"
+version = "0.1.0"
+edition = "2024"
+description = "cais: Slots — atomic file-locked reservation ledger with protected reserves for the cai family"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+repository = "https://git.corbet.ch/corbet-ai/cais"
+publish = false
+
+[workspace]
+members = ["."]
+default-members = ["."]
+
+[dependencies]
+anyhow = "1.0.105"
+libc = "0.2.192"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+cai-o = { git = "https://git.corbet.ch/corbet-ai/cai.git", rev = "36b3081462757b2492fa0b90485d70f60c9916ba", package = "cai-o" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[[bin]]
+name = "cais"
+path = "src/bin/cais.rs"
