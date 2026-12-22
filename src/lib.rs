@@ -70,7 +70,6 @@ pub struct HolderProcess {
 struct ProcStat {
     state: char,
     ppid: u32,
-    pgrp: u32,
     start_time: u64,
 }
 
@@ -81,13 +80,11 @@ fn parse_proc_stat(raw: &str) -> Option<ProcStat> {
     let mut fields = after.split_ascii_whitespace();
     let state = fields.next()?.chars().next()?;
     let ppid: u32 = fields.next()?.parse().ok()?;
-    let pgrp: u32 = fields.next()?.parse().ok()?;
-    // Field 22 (starttime) is 16 fields after field 5 (pgrp).
-    let start_time: u64 = fields.nth(16)?.parse().ok()?;
+    // Field 22 (starttime) is 17 fields after field 4 (ppid).
+    let start_time: u64 = fields.nth(17)?.parse().ok()?;
     Some(ProcStat {
         state,
         ppid,
-        pgrp,
         start_time,
     })
 }
@@ -150,66 +147,11 @@ pub fn is_process_alive(proc: HolderProcess) -> bool {
     }
 }
 
-/// Returns `true` iff a process of process group `pgid` still runs. `kill(-pgid, 0)` also
-/// reaches a process that has ended and was not collected, so the process table is asked too:
-/// where nobody collects orphans, such a group would keep its reservation for ever.
-/// Fails closed (`true`) on permission errors (`EPERM`) and where the table cannot tell. Guards
-/// against `pgid <= 1` so we never call `kill(0, 0)` or `kill(-1, 0)`.
+/// Returns `true` iff a process of process group `pgid` still runs, by the check of the
+/// harness crate that starts such groups ([`caih::group_runs`]): ended processes that nobody
+/// collected do not count, and where it cannot tell the group runs.
 pub fn is_pgid_alive(pgid: u32) -> bool {
-    if pgid <= 1 || pgid > i32::MAX as u32 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
-        if rc == 0 {
-            return !only_ended_processes(pgid);
-        }
-        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pgid;
-        false
-    }
-}
-
-/// Whether the process table shows members of group `pgid` and none of them runs. `false`
-/// where it cannot tell.
-#[cfg(unix)]
-fn only_ended_processes(pgid: u32) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    let mut seen = false;
-    for pid in entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()) {
-        // A process that is gone meanwhile has no file to read.
-        let Ok(stat) = read_proc_stat(pid) else {
-            continue;
-        };
-        if stat.pgrp != pgid {
-            continue;
-        }
-        if is_live_state(stat.state) || has_running_thread(pid) {
-            return false;
-        }
-        seen = true;
-    }
-    seen
-}
-
-/// A process whose first thread has ended reads as ended while its other threads run.
-#[cfg(unix)]
-fn has_running_thread(pid: u32) -> bool {
-    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
-        return false;
-    };
-    threads.flatten().any(|thread| {
-        fs::read_to_string(thread.path().join("stat"))
-            .ok()
-            .and_then(|text| parse_proc_stat(&text))
-            .is_some_and(|stat| is_live_state(stat.state))
-    })
+    caih::group_runs(pgid)
 }
 
 /// Returns `true` iff either the holder process OR any process in the recorded harness process
@@ -2436,6 +2378,37 @@ mod tests {
         }
         assert!(!is_pgid_alive(pgid), "an ended group still counts");
         child.wait().unwrap();
+    }
+
+    /// The kernel cuts a process name at 15 bytes, also inside a letter; its `stat` file is
+    /// then no text, and it must still be seen to run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_member_whose_name_is_no_text_is_alive() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("aaaaaaaaaaaaaaé");
+        std::os::unix::fs::symlink("/bin/sleep", &program).unwrap();
+        // The leader leaves it running in its group, ends, and is not collected.
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", r#""$0" 30 >/dev/null 2>&1 &"#])
+            .arg(&program)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = leader.id();
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        while unsafe { libc::waitid(libc::P_PID, pgid, &mut info, flags) } != 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+        }
+        // Until the kernel has given the child its new name, it is still the leader's `sh`.
+        thread::sleep(Duration::from_millis(200));
+        let alive = is_pgid_alive(pgid);
+        unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+        leader.wait().unwrap();
+        assert!(alive, "a running member was not seen");
     }
 
     #[test]

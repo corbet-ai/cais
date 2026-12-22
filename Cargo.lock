@@ -67,6 +67,22 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "caih"
 version = "0.1.0"
+source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=40add399e79d7a5c631add3dfa832b53e1f23594#40add399e79d7a5c631add3dfa832b53e1f23594"
+dependencies = [
+ "anyhow",
+ "cfrgl",
+ "libc",
+ "nix",
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "toml",
+ "wait-timeout",
+]
+
+[[package]]
+name = "caih"
+version = "0.1.0"
 source = "git+https://git.corbet.ch/corbet-ai/caih.git?rev=8444a093155584d4f2b795059b2ea37e2ea6a30a#8444a093155584d4f2b795059b2ea37e2ea6a30a"
 dependencies = [
  "anyhow",
@@ -86,7 +102,7 @@ version = "0.1.0"
 source = "git+https://git.corbet.ch/corbet-ai/caio.git?rev=d43fc9bfb881aa9fd0fe8a82615e92e9b8906637#d43fc9bfb881aa9fd0fe8a82615e92e9b8906637"
 dependencies = [
  "anyhow",
- "caih",
+ "caih 0.1.0 (git+https://git.corbet.ch/corbet-ai/caih.git?rev=8444a093155584d4f2b795059b2ea37e2ea6a30a)",
  "clap",
  "serde",
  "serde_json",
@@ -97,6 +113,7 @@ name = "cais"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "caih 0.1.0 (git+https://git.corbet.ch/corbet-ai/caih.git?rev=40add399e79d7a5c631add3dfa832b53e1f23594)",
  "caio",
  "clap",
  "libc",

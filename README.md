@@ -23,8 +23,9 @@ before releasing, in one step under `state.lock`; if neither can be
 written, the reservation stays and an error is returned.
 
 The crate is `cais` (library plus the `cais` binary). It depends on
-`caio` pinned by `rev` to `corbet-ai/caio` and on nothing in
-`corbet-ai/cai`; the shared `state.lock`, cache schema and
+`caio` and `caih`, pinned by `rev` to their `corbet-ai` repositories, and on
+nothing in `corbet-ai/cai`; whether a harness's process group still runs is
+asked of `caih::group_runs`; the shared `state.lock`, cache schema and
 `observe_with_hooks` are the contract with matching and observation.
 
 ### State files and schema
