@@ -70,6 +70,7 @@ pub struct HolderProcess {
 struct ProcStat {
     state: char,
     ppid: u32,
+    pgrp: u32,
     start_time: u64,
 }
 
@@ -80,11 +81,13 @@ fn parse_proc_stat(raw: &str) -> Option<ProcStat> {
     let mut fields = after.split_ascii_whitespace();
     let state = fields.next()?.chars().next()?;
     let ppid: u32 = fields.next()?.parse().ok()?;
-    // After state (field 3, idx 0) and ppid (field 4, idx 1), field 22 (starttime) is 17 fields later.
-    let start_time: u64 = fields.nth(17)?.parse().ok()?;
+    let pgrp: u32 = fields.next()?.parse().ok()?;
+    // Field 22 (starttime) is 16 fields after field 5 (pgrp).
+    let start_time: u64 = fields.nth(16)?.parse().ok()?;
     Some(ProcStat {
         state,
         ppid,
+        pgrp,
         start_time,
     })
 }
@@ -147,9 +150,11 @@ pub fn is_process_alive(proc: HolderProcess) -> bool {
     }
 }
 
-/// Returns `true` iff any process in process group `pgid` still exists (`kill(-pgid, 0)`).
-/// Fails closed (`true`) on permission errors (`EPERM`). Guards against `pgid <= 1` so we never
-/// call `kill(0, 0)` or `kill(-1, 0)`.
+/// Returns `true` iff a process of process group `pgid` still runs. `kill(-pgid, 0)` also
+/// reaches a process that has ended and was not collected, so the process table is asked too:
+/// where nobody collects orphans, such a group would keep its reservation for ever.
+/// Fails closed (`true`) on permission errors (`EPERM`) and where the table cannot tell. Guards
+/// against `pgid <= 1` so we never call `kill(0, 0)` or `kill(-1, 0)`.
 pub fn is_pgid_alive(pgid: u32) -> bool {
     if pgid <= 1 || pgid > i32::MAX as u32 {
         return false;
@@ -158,7 +163,7 @@ pub fn is_pgid_alive(pgid: u32) -> bool {
     {
         let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
         if rc == 0 {
-            return true;
+            return !only_ended_processes(pgid);
         }
         io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
@@ -167,6 +172,44 @@ pub fn is_pgid_alive(pgid: u32) -> bool {
         let _ = pgid;
         false
     }
+}
+
+/// Whether the process table shows members of group `pgid` and none of them runs. `false`
+/// where it cannot tell.
+#[cfg(unix)]
+fn only_ended_processes(pgid: u32) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut seen = false;
+    for pid in entries.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()) {
+        // A process that is gone meanwhile has no file to read.
+        let Ok(stat) = read_proc_stat(pid) else {
+            continue;
+        };
+        if stat.pgrp != pgid {
+            continue;
+        }
+        if is_live_state(stat.state) || has_running_thread(pid) {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
+/// A process whose first thread has ended reads as ended while its other threads run.
+#[cfg(unix)]
+fn has_running_thread(pid: u32) -> bool {
+    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    threads.flatten().any(|thread| {
+        fs::read_to_string(thread.path().join("stat"))
+            .ok()
+            .and_then(|text| parse_proc_stat(&text))
+            .is_some_and(|stat| is_live_state(stat.state))
+    })
 }
 
 /// Returns `true` iff either the holder process OR any process in the recorded harness process
@@ -2374,6 +2417,25 @@ mod tests {
             "concurrent settle_refresh poisoned cache: {cached:?}"
         );
         assert_eq!(cached.left, Some(80.0));
+    }
+
+    #[test]
+    fn a_group_of_ended_uncollected_processes_is_not_alive() {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        // Wait until it has ended and leave it uncollected: `kill(-pgid, 0)` still reaches it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        while unsafe { libc::waitid(libc::P_PID, pgid, &mut info, flags) } != 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+        }
+        assert!(!is_pgid_alive(pgid), "an ended group still counts");
+        child.wait().unwrap();
     }
 
     #[test]
