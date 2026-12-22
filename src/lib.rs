@@ -2388,15 +2388,22 @@ mod tests {
         use std::os::unix::process::CommandExt as _;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("aaaaaaaaaaaaaaé");
-        std::os::unix::fs::symlink("/bin/sleep", &program).unwrap();
-        // The leader leaves it running in its group, ends, and is not collected.
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        // The leader leaves it running in its group, ends, and is not collected. It is a shell
+        // under that name, waiting on a pipe this test holds: every build host has `/bin/sh`.
         let mut leader = std::process::Command::new("sh")
-            .args(["-c", r#""$0" 30 >/dev/null 2>&1 &"#])
+            .args([
+                "-c",
+                r#"exec 3<&0; "$0" -c 'read held <&3' >/dev/null 2>&1 &"#,
+            ])
             .arg(&program)
             .process_group(0)
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let pgid = leader.id();
+        // Held here: `wait` would close it and so end the member.
+        let held = leader.stdin.take();
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let flags = libc::WEXITED | libc::WNOWAIT;
         while unsafe { libc::waitid(libc::P_PID, pgid, &mut info, flags) } != 0 {
@@ -2408,6 +2415,7 @@ mod tests {
         let alive = is_pgid_alive(pgid);
         unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
         leader.wait().unwrap();
+        drop(held);
         assert!(alive, "a running member was not seen");
     }
 
