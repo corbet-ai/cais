@@ -1,3 +1,5 @@
+#![cfg(feature = "cli")]
+
 use std::process::{Command, Output};
 
 use serde_json::Value;

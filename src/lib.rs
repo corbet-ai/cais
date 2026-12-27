@@ -858,6 +858,20 @@ impl Ledger {
         consumed_pools: &[&str],
         reservation_ids: &[String],
     ) -> Result<()> {
+        self.settle_unknown_with_cache_save(consumed_pools, reservation_ids, |lock, cache| {
+            lock.save_cache(cache)
+        })
+    }
+
+    fn settle_unknown_with_cache_save<F>(
+        &self,
+        consumed_pools: &[&str],
+        reservation_ids: &[String],
+        save_cache: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&StateLock, &CacheFile) -> Result<()>,
+    {
         let lock = StateLock::acquire(&self.state_dir)?;
         let mut cache = lock.load_cache()?;
         cache.schema_version = caio::CACHE_SCHEMA_VERSION;
@@ -869,7 +883,7 @@ impl Ledger {
             cache.mark_unknown(pool, now);
         }
         // Write cache FIRST; if this fails, reservations stay in `slots.json`.
-        lock.save_cache(&cache)?;
+        save_cache(&lock, &cache)?;
 
         if !reservation_ids.is_empty() {
             let before = slots.reservations.len();
@@ -1086,6 +1100,13 @@ impl Ledger {
     /// `observe-cache.json`. If writing `observe-cache.json` fails, `slots.json` is untouched and
     /// an error is returned.
     pub fn release_by_id(&self, id: &str) -> Result<bool> {
+        self.release_by_id_with_cache_save(id, |lock, cache| lock.save_cache(cache))
+    }
+
+    fn release_by_id_with_cache_save<F>(&self, id: &str, save_cache: F) -> Result<bool>
+    where
+        F: FnOnce(&StateLock, &CacheFile) -> Result<()>,
+    {
         let lock = StateLock::acquire(&self.state_dir)?;
         let mut slots = load_file(&self.data_path())?;
         let now = now_secs();
@@ -1121,7 +1142,7 @@ impl Ledger {
             cache.mark_unknown(pool, now);
         }
         // Persist unknown markers FIRST; if this fails, leave `slots.json` intact on disk.
-        lock.save_cache(&cache)?;
+        save_cache(&lock, &cache)?;
 
         slots.reservations = keep;
         save_file_atomic(&self.data_path(), &slots)?;
@@ -1961,14 +1982,21 @@ mod tests {
             panic!("expected grant");
         };
 
-        // Replace observe-cache.json with a directory so writing observe-cache.json fails!
-        let cache_file = caio::cache_path(&state);
-        fs::remove_file(&cache_file).unwrap();
-        fs::create_dir(&cache_file).unwrap();
-
+        let mut save_called = false;
         let err = ledger
-            .settle_unknown(&["p"], std::slice::from_ref(&res.id))
+            .settle_unknown_with_cache_save(
+                &["p"],
+                std::slice::from_ref(&res.id),
+                |_lock, _cache| {
+                    save_called = true;
+                    bail!("injected observe-cache.json write failure")
+                },
+            )
             .unwrap_err();
+        assert!(
+            save_called,
+            "load_cache must succeed before save_cache fails"
+        );
         assert!(
             format!("{err:#}").contains("observe-cache.json"),
             "unexpected error: {err:#}"
@@ -2024,12 +2052,20 @@ mod tests {
         let TakeOutcome::Granted(res_fail) = ledger.take(&req("p-fail", 5.0, "w")).unwrap() else {
             panic!("expected grant");
         };
-        let cache_file = caio::cache_path(&state);
-        fs::remove_file(&cache_file).unwrap();
-        fs::create_dir(&cache_file).unwrap();
-        assert!(ledger.release_by_id(&res_fail.id).is_err());
+        let mut save_called = false;
+        assert!(
+            ledger
+                .release_by_id_with_cache_save(&res_fail.id, |_lock, _cache| {
+                    save_called = true;
+                    bail!("injected observe-cache.json write failure")
+                })
+                .is_err()
+        );
+        assert!(
+            save_called,
+            "load_cache must succeed before save_cache fails"
+        );
         assert_eq!(ledger.list(Some("p-fail")).unwrap().len(), 1);
-        fs::remove_dir(&cache_file).unwrap();
 
         // 3. Dead holder release by (pool, holder) succeeds and marks its pool unknown.
         seed_cache(&state, "p-dead", 80.0, now_secs());
@@ -2128,8 +2164,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::new(dir.path().to_path_buf());
         seed_cache(dir.path(), "p1", 100.0, now_secs());
-        let mk = |holder: &str| TakeRequest {
-            pool: "p1".into(),
+        seed_cache(dir.path(), "p2", 100.0, now_secs());
+        let mk = |pool: &str, holder: &str| TakeRequest {
+            pool: pool.into(),
             units: 1.0,
             holder: holder.into(),
             capacity: 100.0,
@@ -2143,9 +2180,14 @@ mod tests {
             attempt: 1,
             floors: Vec::new(),
         };
-        let one = ledger.take(&mk("h1")).unwrap();
-        assert!(matches!(one, TakeOutcome::Granted(_)), "{one:?}");
-        let two = ledger.take(&mk("h2")).unwrap();
+        let one = ledger.take_many(&[mk("p1", "h1"), mk("p2", "h1")]).unwrap();
+        let TakeManyOutcome::Granted(grants) = one else {
+            panic!("expected multi-pool grant: {one:?}");
+        };
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0].lane_index, Some(0));
+        assert_eq!(grants[1].lane_index, Some(0));
+        let two = ledger.take(&mk("p1", "h2")).unwrap();
         assert!(
             matches!(
                 two,
@@ -2158,8 +2200,19 @@ mod tests {
             "{two:?}"
         );
         // Multi-pool same holder counts once: a second pool for h1 in same offer reuses lane 0.
-        let state = ledger.pool_reservation_state("p1").unwrap();
-        assert_eq!(state.active_lanes, 1);
+        assert_eq!(ledger.pool_reservation_state("p1").unwrap().active_lanes, 1);
+        assert_eq!(ledger.pool_reservation_state("p2").unwrap().active_lanes, 1);
+        let ids: Vec<String> = grants.into_iter().map(|r| r.id).collect();
+        ledger.settle_unknown(&["p1", "p2"], &ids).unwrap();
+        seed_cache(dir.path(), "p1", 100.0, now_secs());
+        seed_cache(dir.path(), "p2", 100.0, now_secs());
+        let retry = ledger.take_many(&[mk("p1", "h2"), mk("p2", "h2")]).unwrap();
+        let TakeManyOutcome::Granted(retry_grants) = retry else {
+            panic!("released lane must be reusable: {retry:?}");
+        };
+        assert_eq!(retry_grants.len(), 2);
+        assert_eq!(retry_grants[0].lane_index, Some(0));
+        assert_eq!(retry_grants[1].lane_index, Some(0));
     }
 
     #[test]
@@ -2202,9 +2255,16 @@ mod tests {
         let TakeOutcome::Granted(res1) = one else {
             panic!("first take must grant: {one:?}");
         };
-        let two = ledger.take(&mk(p2, "o-two")).unwrap();
-        assert!(matches!(two, TakeOutcome::Granted(_)), "{two:?}");
-        let three = ledger.take(&mk(p3, "o-three")).unwrap();
+        let two = ledger.take(&mk(p2, "o-one")).unwrap();
+        let TakeOutcome::Granted(res2) = two else {
+            panic!("second take must grant: {two:?}");
+        };
+        let mut r1_no_idx = res1.clone();
+        let mut r2_no_idx = res2.clone();
+        r1_no_idx.lane_index = None;
+        r2_no_idx.lane_index = None;
+        assert_eq!(offer_lane_count("acc/m1/a1", &[r1_no_idx, r2_no_idx]), 2);
+        let three = ledger.take(&mk(p3, "o-one")).unwrap();
         assert!(
             matches!(
                 three,
@@ -2222,7 +2282,7 @@ mod tests {
         // Releasing the first reservation frees its lane for the third process.
         ledger.settle_unknown(&["p1"], &[res1.id]).unwrap();
         seed_cache(dir.path(), "p1", 100.0, now_secs());
-        let retry = ledger.take(&mk(p3, "o-three")).unwrap();
+        let retry = ledger.take(&mk(p3, "o-one")).unwrap();
         assert!(
             matches!(retry, TakeOutcome::Granted(_)),
             "released lane must be reusable: {retry:?}"

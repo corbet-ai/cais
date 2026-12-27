@@ -42,7 +42,7 @@ Global flag: `--state-dir <PATH>` (default: `$XDG_STATE_HOME/cai`, then
 `$HOME/.local/state/cai`).
 
 `cais slot take` takes declared pool values as flags; resolving them
-from `a/` is the caller's job until slice 03 (this keeps `cais` free of
+from `a/` is the caller's job (this keeps `cais` free of
 a catalog dependency on `cai-m`).
 
 ```sh
