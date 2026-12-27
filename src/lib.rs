@@ -2380,6 +2380,30 @@ mod tests {
         child.wait().unwrap();
     }
 
+    #[test]
+    fn a_group_collected_while_we_ask_is_not_alive() {
+        use std::os::unix::process::CommandExt;
+        for round in 0..30u32 {
+            let mut child = std::process::Command::new("true")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pgid = child.id();
+            while read_proc_stat(pgid).is_ok_and(|stat| is_live_state(stat.state)) {
+                std::thread::yield_now();
+            }
+            // Ended, not collected; collected at another moment of the questions each time.
+            let collector = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_micros(u64::from(round) * 100));
+                child.wait().unwrap();
+            });
+            while !collector.is_finished() {
+                assert!(!is_pgid_alive(pgid), "round {round}");
+            }
+            collector.join().unwrap();
+        }
+    }
+
     /// The kernel cuts a process name at 15 bytes, also inside a letter; its `stat` file is
     /// then no text, and it must still be seen to run.
     #[cfg(target_os = "linux")]
