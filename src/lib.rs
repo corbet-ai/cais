@@ -90,7 +90,9 @@ fn parse_proc_stat(raw: &str) -> Option<ProcStat> {
 }
 
 fn read_proc_stat(pid: u32) -> io::Result<ProcStat> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // The process name in it may be cut inside a letter, so it need not be valid UTF-8.
+    let raw = fs::read(format!("/proc/{pid}/stat"))?;
+    let text = String::from_utf8_lossy(&raw);
     parse_proc_stat(&text).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -512,7 +514,7 @@ impl Ledger {
 
     /// Convenience helper for hooks that already hold `lock` and `cache` but have not loaded `slots`.
     fn reap_dead_with_cache(&self, lock: &StateLock, cache: &mut CacheFile) -> Result<()> {
-        if !self.data_path().exists() {
+        if !self.data_path().try_exists()? {
             return Ok(());
         }
         let mut slots = load_file(&self.data_path())?;
@@ -577,38 +579,37 @@ impl Ledger {
 
         self.reap_dead_locked(&lock, &mut cache, &mut slots, granted_at)?;
 
-        // Lane admission: one attempt holds one lane of its offer across all its pools.
-        // Uses the ONE shared counting & busy predicate shared with matching (`cai-m`).
-        let mut lane_checked: Vec<&str> = Vec::new();
-        for req in reqs {
-            if req.lanes == 0 || lane_checked.contains(&req.offer_key.as_str()) {
+        // Lane admission: one attempt holds one lane of its offer across all its pools, and a
+        // batch needs one free lane for each attempt in it. Every granted lane gets its own
+        // index, so two takes of one process never count as one.
+        // Uses the ONE shared counting predicate shared with matching (`cai-m`).
+        let mut new_lanes: Vec<(&str, BatchAttempt<'_>, u32)> = Vec::new();
+        for req in reqs.iter().filter(|r| r.lanes > 0) {
+            let key = req.offer_key.as_str();
+            let attempt = batch_attempt(req);
+            if new_lanes.iter().any(|(k, a, _)| *k == key && *a == attempt) {
                 continue;
             }
-            lane_checked.push(req.offer_key.as_str());
-            if is_offer_lanes_busy(&slots.reservations, &req.offer_key, req.lanes) {
-                let active = active_lane_count_slice(&slots.reservations, &req.offer_key);
+            let active = active_lane_count_slice(&slots.reservations, key);
+            let pending = new_lanes.iter().filter(|(k, ..)| *k == key).count() as u32;
+            if active.saturating_add(pending) >= req.lanes {
                 return Ok(TakeManyOutcome::Refused(SlotError::BusyLanes {
                     offer_key: req.offer_key.clone(),
                     lanes: req.lanes,
                     active,
                 }));
             }
-        }
-        let batch_lane_index: Option<u32> = reqs.iter().find(|r| r.lanes > 0).map(|first| {
-            let mut used: Vec<u32> = slots
+            let mut idx = 0u32;
+            while slots
                 .reservations
                 .iter()
-                .filter(|r| r.offer_key == first.offer_key && is_reservation_alive(r))
-                .filter_map(|r| r.lane_index)
-                .collect();
-            used.sort_unstable();
-            used.dedup();
-            let mut idx = 0u32;
-            while used.contains(&idx) {
+                .any(|r| r.offer_key == key && r.lane_index == Some(idx))
+                || new_lanes.iter().any(|(k, _, i)| *k == key && *i == idx)
+            {
                 idx += 1;
             }
-            idx
-        });
+            new_lanes.push((key, attempt, idx));
+        }
 
         let mut pending_by_pool: HashMap<&str, f64> = HashMap::new();
         for req in reqs {
@@ -671,11 +672,10 @@ impl Ledger {
                 harness_pgid: None,
                 acquired_at: granted_at,
                 offer_key: req.offer_key.clone(),
-                lane_index: if req.lanes > 0 {
-                    batch_lane_index
-                } else {
-                    None
-                },
+                lane_index: new_lanes
+                    .iter()
+                    .find(|(k, a, _)| *k == req.offer_key && *a == batch_attempt(req))
+                    .map(|(.., idx)| *idx),
                 order_id: req.order_id.clone(),
                 attempt: (req.attempt > 0).then_some(req.attempt),
             };
@@ -884,7 +884,7 @@ impl Ledger {
     }
 
     fn remove_reservations_locked(&self, reservation_ids: &[String]) -> Result<()> {
-        if reservation_ids.is_empty() || !self.data_path().exists() {
+        if reservation_ids.is_empty() || !self.data_path().try_exists()? {
             return Ok(());
         }
         let mut slots = load_file(&self.data_path())?;
@@ -904,7 +904,7 @@ impl Ledger {
         let (cache, snapshot) = match StateLock::acquire_if_dir_exists(&self.state_dir)? {
             Some(lock) => {
                 let cache = lock.load_cache()?;
-                let slots = if self.data_path().exists() {
+                let slots = if self.data_path().try_exists()? {
                     load_file(&self.data_path())?
                 } else {
                     LedgerFile::default()
@@ -1057,7 +1057,7 @@ impl Ledger {
         let Some(lock) = StateLock::acquire_if_dir_exists(&self.state_dir)? else {
             return Ok(LedgerSnapshot::default());
         };
-        let reservations = if self.data_path().exists() {
+        let reservations = if self.data_path().try_exists()? {
             load_file(&self.data_path())?.reservations
         } else {
             Vec::new()
@@ -1187,7 +1187,7 @@ impl Ledger {
     /// Reap dead holders (marking their pools unknown first) and return remaining live
     /// reservations (optionally filtered by pool).
     pub fn list(&self, pool: Option<&str>) -> Result<Vec<Reservation>> {
-        if !self.data_path().exists() {
+        if !self.data_path().try_exists()? {
             return Ok(Vec::new());
         }
         let lock = StateLock::acquire(&self.state_dir)?;
@@ -1349,15 +1349,29 @@ fn validate_request(req: &TakeRequest) -> std::result::Result<(), SlotError> {
     Ok(())
 }
 
-/// Identity of the attempt holding a lane: order id + attempt + holder pid + process start
-/// time. Lanes are counted per live reservation identity, never by holder string: fifty
-/// concurrent `cai run` processes may share `cai-run:a1` but never an identity.
+/// Order id, attempt, holder pid and process start time of one request of a batch.
+type BatchAttempt<'a> = (&'a str, u32, u32, u64);
+
+fn batch_attempt(req: &TakeRequest) -> BatchAttempt<'_> {
+    (
+        &req.order_id,
+        req.attempt,
+        req.process.pid,
+        req.process.start_time,
+    )
+}
+
+/// Identity of one held lane: order id + attempt + holder pid + process start time + lane
+/// index. Lanes are counted per live identity, never by holder string: fifty concurrent
+/// `cai run` processes may share `cai-run:a1` but never an identity. The lane index keeps
+/// two takes of one process apart, also when it names no order.
 #[derive(PartialEq, Eq, Hash)]
 struct LaneIdentity {
     order_id: String,
     attempt: Option<u32>,
     pid: u32,
     proc_start_time: u64,
+    lane_index: Option<u32>,
 }
 
 fn lane_identity(r: &Reservation) -> LaneIdentity {
@@ -1366,6 +1380,7 @@ fn lane_identity(r: &Reservation) -> LaneIdentity {
         attempt: r.attempt,
         pid: r.pid,
         proc_start_time: r.proc_start_time,
+        lane_index: r.lane_index,
     }
 }
 
@@ -1449,7 +1464,10 @@ fn active_units(file: &LedgerFile, pool: &str) -> f64 {
 }
 
 fn load_file(path: &Path) -> Result<LedgerFile> {
-    if !path.exists() {
+    let there = path
+        .try_exists()
+        .with_context(|| format!("cannot read slot ledger {}", path.display()))?;
+    if !there {
         return Ok(LedgerFile::default());
     }
     let text = fs::read_to_string(path)
@@ -2539,5 +2557,98 @@ mod tests {
             "cached pool must stay ok after retry: {cached:?}"
         );
         assert_eq!(cached.left, Some(75.0));
+    }
+
+    fn lane_req(order_id: &str, pool: &str) -> TakeRequest {
+        TakeRequest {
+            offer_key: "acc/m1/a1".into(),
+            lanes: 2,
+            order_id: order_id.into(),
+            ..req(pool, 1.0, "h")
+        }
+    }
+
+    /// One process may hold several lanes; each take counts, also without an order id.
+    #[test]
+    fn every_take_of_one_process_holds_its_own_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        seed_cache(dir.path(), "p1", 100.0, now_secs());
+        for _ in 0..2 {
+            let one = ledger.take(&lane_req("", "p1")).unwrap();
+            assert!(matches!(one, TakeOutcome::Granted(_)), "{one:?}");
+        }
+        let third = ledger.take(&lane_req("", "p1")).unwrap();
+        assert!(
+            matches!(
+                third,
+                TakeOutcome::Refused(SlotError::BusyLanes { active: 2, .. })
+            ),
+            "{third:?}"
+        );
+    }
+
+    #[test]
+    fn a_batch_of_two_attempts_needs_two_free_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        seed_cache(dir.path(), "p1", 100.0, now_secs());
+        seed_cache(dir.path(), "p2", 100.0, now_secs());
+        let first = ledger.take(&lane_req("o-1", "p1")).unwrap();
+        assert!(matches!(first, TakeOutcome::Granted(_)), "{first:?}");
+        let two = [lane_req("o-2", "p1"), lane_req("o-3", "p2")];
+        let refused = ledger.take_many(&two).unwrap();
+        assert!(
+            matches!(
+                refused,
+                TakeManyOutcome::Refused(SlotError::BusyLanes { .. })
+            ),
+            "{refused:?}"
+        );
+        // One attempt over two pools takes the one lane left, and counts once.
+        let one = [lane_req("o-2", "p1"), lane_req("o-2", "p2")];
+        let granted = ledger.take_many(&one).unwrap();
+        assert!(
+            matches!(granted, TakeManyOutcome::Granted(_)),
+            "{granted:?}"
+        );
+        let snapshot = ledger.snapshot_readonly().unwrap();
+        assert_eq!(snapshot.offer_lane_count("acc/m1/a1"), 2);
+    }
+
+    /// The kernel cuts a process name at 15 bytes, also inside a letter.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_holder_whose_name_is_no_text_can_be_identified() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("aaaaaaaaaaaaaaé");
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        let mut child = Command::new(&program)
+            .args(["-c", "read held"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let holder = HolderProcess::for_pid(child.id());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(holder.is_ok(), "{holder:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ledger_that_cannot_be_looked_at_is_not_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let ledger = Ledger::new(state.clone());
+        assert!(ledger.list(None).unwrap().is_empty());
+        std::fs::create_dir(&state).unwrap();
+        std::fs::write(state.join("slots.json"), "{}").unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = ledger.list(None);
+        // Root looks into a locked folder all the same.
+        let root = std::fs::read_dir(&state).is_ok();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(root || listed.is_err(), "{listed:?}");
     }
 }
