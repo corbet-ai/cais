@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Result, bail};
-use cais::{HolderProcess, Ledger, Reservation, TakeOutcome, TakeRequest};
+use cais::{DeclaredPool, DeclaredTakeOutcome, HolderProcess, Ledger, take_declared_slot};
 use clap::{Parser, Subcommand};
 
 /// Slots CLI: atomic reservation ledger over declared quota pools.
@@ -73,42 +73,6 @@ enum SlotCmd {
         #[arg(long)]
         json: bool,
     },
-}
-
-struct DeclaredPool {
-    capacity: f64,
-    protected_reserve: f64,
-    max_age_secs: u64,
-    unmetered: bool,
-}
-
-enum DeclaredTakeOutcome {
-    Granted(Reservation),
-    Refused(String),
-}
-
-fn take_declared_slot(
-    ledger: &Ledger,
-    pool: &str,
-    units: f64,
-    holder: &str,
-    decl: DeclaredPool,
-    process: HolderProcess,
-) -> Result<DeclaredTakeOutcome> {
-    let req = TakeRequest::pool_only(
-        pool.to_owned(),
-        units,
-        holder.to_owned(),
-        decl.capacity,
-        decl.protected_reserve,
-        decl.max_age_secs,
-        decl.unmetered,
-        process,
-    );
-    match ledger.take(&req)? {
-        TakeOutcome::Granted(res) => Ok(DeclaredTakeOutcome::Granted(res)),
-        TakeOutcome::Refused(err) => Ok(DeclaredTakeOutcome::Refused(err.to_string())),
-    }
 }
 
 fn fmt_num(v: f64) -> String {

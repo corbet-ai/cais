@@ -433,6 +433,47 @@ pub enum TakeOutcome {
     Refused(SlotError),
 }
 
+/// Declared pool parameters for [`take_declared_slot`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeclaredPool {
+    pub capacity: f64,
+    pub protected_reserve: f64,
+    pub max_age_secs: u64,
+    pub unmetered: bool,
+}
+
+/// Outcome of [`take_declared_slot`].
+#[derive(Debug)]
+pub enum DeclaredTakeOutcome {
+    Granted(Reservation),
+    Refused(String),
+}
+
+/// Reserve `units` on a declared pool under `state.lock`, stringifying refusal reasons.
+pub fn take_declared_slot(
+    ledger: &Ledger,
+    pool: &str,
+    units: f64,
+    holder: &str,
+    decl: DeclaredPool,
+    process: HolderProcess,
+) -> Result<DeclaredTakeOutcome> {
+    let req = TakeRequest::pool_only(
+        pool.to_owned(),
+        units,
+        holder.to_owned(),
+        decl.capacity,
+        decl.protected_reserve,
+        decl.max_age_secs,
+        decl.unmetered,
+        process,
+    );
+    match ledger.take(&req)? {
+        TakeOutcome::Granted(res) => Ok(DeclaredTakeOutcome::Granted(res)),
+        TakeOutcome::Refused(err) => Ok(DeclaredTakeOutcome::Refused(err.to_string())),
+    }
+}
+
 /// Result of calling [`Ledger::take_many`].
 #[derive(Debug)]
 pub enum TakeManyOutcome {
