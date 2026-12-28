@@ -20,8 +20,8 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "424c45686c371862709469988d9eac3698327e10", version = "0.1.0" }
-caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "19ca061e6e54cb475e14a6a871e1386205273338", version = "0.1.0" }
+caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "61938889db029767b7d3f15426ef0ff39d83e31c", version = "0.1.0" }
+caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "529902ec216cc79a9c96d21674ffc7df06636a22", version = "0.1.0" }
 
 [dev-dependencies]
 libc = "0.2.192"
