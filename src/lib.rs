@@ -728,7 +728,6 @@ impl Ledger {
         targets: &[PoolTarget],
         max_age_secs: u64,
         timeout_override: Option<u64>,
-        repo_root: Option<&Path>,
     ) -> Result<ObservationSnapshot> {
         let ended: Vec<Reservation> = {
             let lock = StateLock::acquire(&self.state_dir)?;
@@ -742,13 +741,7 @@ impl Ledger {
         let serves = |t: &PoolTarget, kept: &CachedPool, now| {
             still_tells(t, kept, units_off(&ended, &t.pool), now, max_age_secs)
         };
-        caio::observe(
-            targets,
-            &self.state_dir,
-            serves,
-            timeout_override,
-            repo_root,
-        )
+        caio::observe(targets, &self.state_dir, serves, timeout_override)
     }
 
     /// What these reservations were taken for has ended. `limit_reached`: because the provider
@@ -1094,7 +1087,7 @@ fn batch_attempt(req: &TakeRequest) -> BatchAttempt<'_> {
 
 /// Identity of one held lane: order id + attempt + holder pid + process start time + lane
 /// index. Lanes are counted per live identity, never by holder string: fifty concurrent
-/// `cai run` processes may share `cai-run:a1` but never an identity. The lane index keeps
+/// `cai job` processes may share `cai-run:a1` but never an identity. The lane index keeps
 /// two takes of one process apart, also when it names no order.
 #[derive(PartialEq, Eq, Hash)]
 struct LaneIdentity {
@@ -1401,7 +1394,7 @@ mod tests {
             ),
         );
         let asking = Ledger::new(state.clone());
-        let look = thread::spawn(move || asking.observe_all(&[slow], 0, None, None).unwrap());
+        let look = thread::spawn(move || asking.observe_all(&[slow], 0, None).unwrap());
         while !asked.exists() {
             thread::sleep(Duration::from_millis(5));
         }
@@ -1412,7 +1405,7 @@ mod tests {
         assert_eq!(look.join().unwrap().pools[0].left, Some(90.0));
         assert_eq!(ledger.active_reserved("p").unwrap(), 40.0);
         thread::sleep(Duration::from_millis(1100));
-        ledger.observe_all(&[says(80, "")], 0, None, None).unwrap();
+        ledger.observe_all(&[says(80, "")], 0, None).unwrap();
         assert_eq!(ledger.active_reserved("p").unwrap(), 0.0);
     }
 
@@ -1903,7 +1896,7 @@ mod tests {
 
     #[test]
     fn lanes_count_processes_not_holder_strings_and_free_on_release() {
-        // Step-2b defect 1: 50 default `cai run` processes share holder "cai-run:a1";
+        // Step-2b defect 1: 50 default `cai job` processes share holder "cai-run:a1";
         // lanes must count live reservations (order id + attempt + pid + start time),
         // never the holder string.
         let dir = tempfile::tempdir().unwrap();

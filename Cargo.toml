@@ -1,6 +1,6 @@
 [package]
 name = "cais"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "cais: Slots — atomic file-locked reservation ledger with protected reserves for the cai family"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
@@ -21,7 +21,7 @@ clap = { version = "4.6.10", features = ["derive"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 caih = { git = "https://git.corbet.ch/corbet-ai/caih.git", rev = "42dcfb3f78bbd83e4e2cdebed8d2bdcdb656e94b", version = "0.1.0" }
-caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "f0177eedf71a9609150722d8ab556a0c1fb988dd", version = "0.2.0" }
+caio = { git = "https://git.corbet.ch/corbet-ai/caio.git", rev = "9a1cc9a532cd7c9fea1ea08359f7f8d789bacf23", version = "0.3.0" }
 
 [dev-dependencies]
 libc = "0.2.192"
