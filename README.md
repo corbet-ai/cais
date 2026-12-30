@@ -11,27 +11,32 @@ model; free and local sources come first.
 
 ## The ledger
 
-One exclusive OS file lock on `<state_dir>/state.lock` guards both
-`observe-cache.json` and `slots.json`, so there is no double-spend
-across threads or processes. `take` reads the newest balance from the
-cache under the lock, checks its age, subtracts active reservations,
-checks the declared reserve, and grants. A reservation never expires
-by time while its holder process (or recorded harness process group)
-lives; it is reaped only when neither lives, or released explicitly.
-Settlement publishes the refreshed balance or marks the pool unknown
-before releasing, in one step under `state.lock`; if neither can be
-written, the reservation stays and an error is returned.
+What is left of a plan is its last reading, less what the slots on it hold, less
+what ended since that reading was asked for. One exclusive OS file lock on
+`<state_dir>/state.lock` guards both `observe-cache.json` and `slots.json`, so
+nothing is spent twice across threads or processes. `take` reads the newest
+balance from the cache under the lock, checks its age, takes off the units, checks
+the declared reserve, and grants. A slot never expires by time while its holder
+process (or recorded harness process group) lives.
+
+When what a slot was taken for has ended, nobody knows how much it drew, and asking
+the plan takes up to 23 seconds. So the one who has finished does not ask: the slot is
+free at once, and its units stay off the plan until the next reading. Whoever needs to
+know next asks, and only if the last reading no longer tells: it serves for as long as
+the caller says, or until what ended since might have used up a tenth of what was free.
+Orders side by side do not disturb each other: a run that ends while somebody asks does
+not spoil that reading.
 
 The crate is `cais` (library plus the `cais` binary). It depends on
 `caio` and `caih`, pinned by `rev` to their `corbet-ai` repositories, and on
 nothing in `corbet-ai/cai`; whether a harness's process group still runs is
 asked of `caih::group_runs`; the shared `state.lock`, cache schema and
-`observe_with_hooks` are the contract with matching and observation.
+`observe` are the contract with matching and observation.
 
 ### State files and schema
 
 See [SCHEMA.md](SCHEMA.md) for the `slots.json` format, `Reservation`
-fields, liveness/reaping rules, and settlement atomicity contract. One
+fields, and when a slot ends. One
 exclusive OS lock (`<state_dir>/state.lock`) guards both `slots.json`
 (owned by `cais`, unversioned) and `observe-cache.json` (owned by
 `caio`, schema v2).

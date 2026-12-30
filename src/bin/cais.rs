@@ -54,8 +54,8 @@ enum SlotCmd {
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         unmetered: Option<bool>,
     },
-    /// Release a slot reservation by its own id (settling the pool unknown first), or reap dead
-    /// reservations by (pool, holder) when their holder process is gone.
+    /// Release a slot by its own id, or those of (pool, holder) when their holder process is gone.
+    /// Its units stay off the pool until the plan is asked again.
     Release {
         #[arg(long)]
         id: Option<String>,
@@ -66,7 +66,7 @@ enum SlotCmd {
         #[arg(long)]
         json: bool,
     },
-    /// List live slot reservations (reaping dead holders first).
+    /// List the slots that are held.
     List {
         #[arg(long)]
         pool: Option<String>,

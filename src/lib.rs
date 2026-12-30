@@ -1,18 +1,17 @@
-//! `cais`: atomic reservation ledger and observation settlement under one shared state lock.
+//! `cais`: who holds how much of a plan, and what is left of it, under one shared lock.
 //!
-//! Guarantees no double-spend across threads or OS processes via ONE exclusive OS file lock on
-//! `<state_dir>/state.lock` guarding BOTH `observe-cache.json` and `slots.json`:
-//! - `take` / `take_many` do everything under `state.lock`: reap dead holders, read the newest
-//!   balance directly from `observe-cache.json` (never from a pre-lock parameter), check its age,
-//!   subtract active reservations, check the declared reserve, and grant.
-//! - Reservations never expire by time while their holder process or recorded harness process
-//!   group lives; each records the holder's `pid`, OS process `proc_start_time`, and optional
-//!   `harness_pgid`, and is reaped only when neither the holder nor any process of that group
-//!   lives, or released explicitly.
-//! - Settlement (including explicit release) is one step under `state.lock`: publish the refreshed
-//!   balance OR mark the consumed/released pool(s) unknown, and ONLY THEN release the
-//!   reservation(s). If neither can be written, the reservation stays and an error is returned.
-//!   Reaping an unsettled dead holder marks its pools unknown until the next successful observation.
+//! What is left of a pool is its last reading, less what the slots on it hold, less what ended
+//! since that reading was asked for. No double-spend across threads or processes: ONE exclusive
+//! file lock on `<state_dir>/state.lock` guards BOTH `observe-cache.json` and `slots.json`.
+//! - `take` / `take_many` do everything under it: read the newest balance (never one that the caller
+//!   had before), check its age, take off the units, check the declared reserve, and grant.
+//! - A slot never expires by time while the process that holds it, or the process group of its
+//!   harness, lives. When neither does, or its holder says so, it has ended.
+//! - What ended holds no lane, but its units stay off the pool until there is a reading that was
+//!   asked for later. Nobody knows how much was drawn, and asking the plan takes up to 23 seconds:
+//!   the next one who needs to know asks, not the one who has finished.
+//! - A limit that the provider reached makes the last reading void before the slot is free. If
+//!   that cannot be written, the slot stays and an error is returned.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -24,12 +23,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use caio::{
-    CacheFile, ObservationSnapshot, ObservationStatus, PoolObservation, PoolTarget, StateLock,
-    binding_left, cached_pool_from_observation,
+    CacheFile, CachedPool, ObservationSnapshot, ObservationStatus, PoolObservation, PoolTarget,
+    StateLock, binding_left, cached_pool_from_observation,
 };
 use serde::{Deserialize, Serialize};
 
 const EPS: f64 = 1e-9;
+
+/// A failed look is not repeated within a minute: where a plan does not answer, each order would
+/// wait for it anew.
+const FAILED_SECS: u64 = 60;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -165,7 +168,7 @@ pub fn is_reservation_alive(res: &Reservation) -> bool {
     res.harness_pgid.is_some_and(is_pgid_alive)
 }
 
-/// One active reservation stored in `slots.json`.
+/// One reservation stored in `slots.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reservation {
     pub id: String,
@@ -189,6 +192,13 @@ pub struct Reservation {
     /// Attempt number within the order (part of the reservation's identity).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
+    /// Its pool has no limit: nothing of it stays off the pool once it ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unmetered: bool,
+    /// When what it was taken for ended. From then on it holds no lane and is not listed; its units
+    /// stay off the pool until a reading is there that was asked for later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
 }
 
 impl Reservation {
@@ -197,6 +207,10 @@ impl Reservation {
             pid: self.pid,
             start_time: self.proc_start_time,
         }
+    }
+
+    fn runs(&self) -> bool {
+        self.ended_at.is_none()
     }
 }
 
@@ -207,7 +221,7 @@ pub struct PoolFloor {
     pub min_percent: f64,
 }
 
-/// Parameters for taking (or previewing) a slot reservation.
+/// Parameters for taking a slot reservation.
 ///
 /// The pool's balance and observation time are NEVER passed by the caller: `take` always reads
 /// the newest cached observation from `observe-cache.json` under `state.lock`.
@@ -273,15 +287,15 @@ impl TakeRequest {
 /// Read-only reservation summary for a single pool.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PoolReservationState {
+    /// Units off the pool: of the slots on it, and of what ended since its last reading.
     pub active_units: f64,
-    pub has_dead_holder: bool,
     pub active_lanes: u32,
 }
 
 /// Read-only snapshot of `slots.json` and `observe-cache.json` exhaustions taken under ONE
-/// `state.lock` acquisition. Never creates `state_dir`, never reaps dead holders, and never
-/// mutates disk. Matching (`cai-m`) reads per-offer lane counts, per-pool reservation states,
-/// and active offer exhaustions from one snapshot using the exact same functions as admission.
+/// `state.lock` acquisition. Never creates `state_dir` and never mutates disk. Matching (`cai-m`)
+/// reads per-offer lane counts, per-pool reservation states, and active offer exhaustions from one
+/// snapshot using the exact same functions as admission.
 #[derive(Debug, Clone, Default)]
 pub struct LedgerSnapshot {
     reservations: Vec<Reservation>,
@@ -291,15 +305,15 @@ pub struct LedgerSnapshot {
 impl LedgerSnapshot {
     /// Live lanes currently held on `offer_key`, counted with the SAME function as admission.
     pub fn offer_lane_count(&self, offer_key: &str) -> u32 {
-        active_lane_count_slice(&self.reservations, offer_key)
+        lanes_in_use(&self.reservations, offer_key)
     }
 
-    /// True iff `offer_key` is busy (all declared `lanes` in use), using the SAME predicate as admission.
+    /// True iff all declared `lanes` of `offer_key` are in use (`0` = it has no such limit).
     pub fn is_offer_busy(&self, offer_key: &str, lanes: u32) -> bool {
-        is_offer_lanes_busy(&self.reservations, offer_key, lanes)
+        lanes > 0 && self.offer_lane_count(offer_key) >= lanes
     }
 
-    /// Read-only reservation summary for `pool` (active units + unsettled dead-holder flag).
+    /// Read-only reservation summary for `pool`.
     pub fn pool_state(&self, pool: &str) -> PoolReservationState {
         summarize_pool_reservations_slice(&self.reservations, pool)
     }
@@ -311,7 +325,7 @@ impl LedgerSnapshot {
     }
 }
 
-/// Non-mutating dry-run view of whether a slot take would succeed.
+/// Whether a slot take would succeed, and what speaks against it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlotPlan {
     pub pool: String,
@@ -489,7 +503,7 @@ struct LedgerFile {
     reservations: Vec<Reservation>,
 }
 
-/// File-locked reservation ledger and settlement coordinator rooted at `state_dir`.
+/// File-locked reservation ledger rooted at `state_dir`.
 ///
 /// Shares `<state_dir>/state.lock` with `caio` so observation cache reads/writes and slot
 /// reservations execute under one lock.
@@ -511,71 +525,21 @@ impl Ledger {
         self.state_dir.join("slots.json")
     }
 
-    /// Reap any reservations whose holder process AND recorded harness process group are both gone.
+    /// The ledger as it is at `now`. What changed by itself is kept at once: that a holder is gone
+    /// is known from the first look on, and a reading asked for after it shows what it drew.
     ///
-    /// Every reaped reservation was never settled, so its pool(s) are marked unknown in `cache`
-    /// (incrementing per-pool `seq`) and `observe-cache.json` is written atomically BEFORE the
-    /// dead reservations are removed from `slots.json`. If writing `observe-cache.json` fails,
-    /// `slots.json` is untouched and the error propagates.
-    fn reap_dead_locked(
-        &self,
-        lock: &StateLock,
-        cache: &mut CacheFile,
-        slots: &mut LedgerFile,
-        now: u64,
-    ) -> Result<bool> {
-        let mut alive = Vec::with_capacity(slots.reservations.len());
-        let mut dead_pools: Vec<String> = Vec::new();
-        let mut seen_dead: HashSet<String> = HashSet::new();
-
-        for res in slots.reservations.drain(..) {
-            if is_reservation_alive(&res) {
-                alive.push(res);
-            } else if seen_dead.insert(res.pool.clone()) {
-                dead_pools.push(res.pool);
-            }
-        }
-
-        if dead_pools.is_empty() {
-            slots.reservations = alive;
-            return Ok(false);
-        }
-
-        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
-        for pool in &dead_pools {
-            cache.mark_unknown(pool, now);
-        }
-        // Persist unknown markers FIRST; if this fails, leave `slots.json` intact on disk.
-        lock.save_cache(cache)?;
-
-        slots.reservations = alive;
-        save_file_atomic(&self.data_path(), slots)?;
-        Ok(true)
-    }
-
-    /// Convenience helper for hooks that already hold `lock` and `cache` but have not loaded `slots`.
-    fn reap_dead_with_cache(&self, lock: &StateLock, cache: &mut CacheFile) -> Result<()> {
-        if !self.data_path().try_exists()? {
-            return Ok(());
-        }
+    /// The lock is not used, but asked for: nobody may write in between.
+    fn load(&self, _held: &StateLock, cache: &CacheFile, now: u64) -> Result<LedgerFile> {
         let mut slots = load_file(&self.data_path())?;
-        let _ = self.reap_dead_locked(lock, cache, &mut slots, now_secs())?;
-        Ok(())
-    }
-
-    /// Reap dead holders only when at least one dead reservation exists (avoiding reading
-    /// `observe-cache.json` when every active holder is alive).
-    fn reap_dead_if_any(&self, lock: &StateLock, slots: &mut LedgerFile, now: u64) -> Result<bool> {
-        if slots.reservations.iter().all(is_reservation_alive) {
-            return Ok(false);
+        if tidy(&mut slots.reservations, cache, now) {
+            save_file_atomic(&self.data_path(), &slots)?;
         }
-        let mut cache = lock.load_cache()?;
-        self.reap_dead_locked(lock, &mut cache, slots, now)
+        Ok(slots)
     }
 
-    /// Attempt to reserve `req.units` on `req.pool`, doing everything under `state.lock`:
-    /// reap dead holders, read newest cached balance, check age, subtract active reservations,
-    /// check declared reserve, and grant.
+    /// Attempt to reserve `req.units` on `req.pool`, doing everything under `state.lock`: read
+    /// the newest cached balance, check its age, take off what is held and what ended since, check
+    /// the declared reserve, and grant.
     pub fn take(&self, req: &TakeRequest) -> Result<TakeOutcome> {
         self.take_with_clock(req, now_secs)
     }
@@ -614,11 +578,9 @@ impl Ledger {
         }
 
         let lock = StateLock::acquire(&self.state_dir)?;
-        let mut cache = lock.load_cache()?;
-        let mut slots = load_file(&self.data_path())?;
+        let cache = lock.load_cache()?;
         let granted_at = clock();
-
-        self.reap_dead_locked(&lock, &mut cache, &mut slots, granted_at)?;
+        let mut slots = self.load(&lock, &cache, granted_at)?;
 
         // Lane admission: one attempt holds one lane of its offer across all its pools, and a
         // batch needs one free lane for each attempt in it. Every granted lane gets its own
@@ -631,7 +593,7 @@ impl Ledger {
             if new_lanes.iter().any(|(k, a, _)| *k == key && *a == attempt) {
                 continue;
             }
-            let active = active_lane_count_slice(&slots.reservations, key);
+            let active = lanes_in_use(&slots.reservations, key);
             let pending = new_lanes.iter().filter(|(k, ..)| *k == key).count() as u32;
             if active.saturating_add(pending) >= req.lanes {
                 return Ok(TakeManyOutcome::Refused(SlotError::BusyLanes {
@@ -644,7 +606,7 @@ impl Ledger {
             while slots
                 .reservations
                 .iter()
-                .any(|r| r.offer_key == key && r.lane_index == Some(idx))
+                .any(|r| r.runs() && r.offer_key == key && r.lane_index == Some(idx))
                 || new_lanes.iter().any(|(k, _, i)| *k == key && *i == idx)
             {
                 idx += 1;
@@ -658,7 +620,7 @@ impl Ledger {
                 Ok(v) => v,
                 Err(err) => return Ok(TakeManyOutcome::Refused(err)),
             };
-            let already_active = active_units(&slots, &req.pool);
+            let already_active = units_off(&slots.reservations, &req.pool);
             let batch_pending = pending_by_pool
                 .get(req.pool.as_str())
                 .copied()
@@ -719,6 +681,8 @@ impl Ledger {
                     .map(|(.., idx)| *idx),
                 order_id: req.order_id.clone(),
                 attempt: (req.attempt > 0).then_some(req.attempt),
+                unmetered: req.unmetered,
+                ended_at: None,
             };
             slots.reservations.push(res.clone());
             granted.push(res);
@@ -728,8 +692,8 @@ impl Ledger {
     }
 
     /// Record the spawned harness's process group (`pgid`) on every reservation in
-    /// `reservation_ids` under `state.lock`, so reaping will not drop the reservation while any
-    /// process in that group lives.
+    /// `reservation_ids` under `state.lock`, so none of them ends while any process in that group
+    /// lives.
     pub fn attach_harness_pgid(&self, reservation_ids: &[String], pgid: u32) -> Result<()> {
         if pgid <= 1 || pgid > i32::MAX as u32 {
             bail!("invalid harness process group {pgid}");
@@ -757,8 +721,8 @@ impl Ledger {
         Ok(())
     }
 
-    /// Observe all `targets` under the shared `state.lock`, reaping dead unsettled holders first
-    /// so dead reservations mark pools unknown before cache checks and fresh observations clear them.
+    /// Observe all `targets`, asking only the plans whose last reading no longer tells what is left
+    /// (see [`still_tells`]). `max_age_secs = 0` asks all of them.
     pub fn observe_all(
         &self,
         targets: &[PoolTarget],
@@ -766,48 +730,59 @@ impl Ledger {
         timeout_override: Option<u64>,
         repo_root: Option<&Path>,
     ) -> Result<ObservationSnapshot> {
-        caio::observe_with_hooks(
+        let ended: Vec<Reservation> = {
+            let lock = StateLock::acquire(&self.state_dir)?;
+            let slots = self.load(&lock, &lock.load_cache()?, now_secs())?;
+            slots
+                .reservations
+                .into_iter()
+                .filter(|r| !r.runs())
+                .collect()
+        };
+        let serves = |t: &PoolTarget, kept: &CachedPool, now| {
+            still_tells(t, kept, units_off(&ended, &t.pool), now, max_age_secs)
+        };
+        caio::observe(
             targets,
             &self.state_dir,
-            |_| max_age_secs,
+            serves,
             timeout_override,
             repo_root,
-            |lock, cache| self.reap_dead_with_cache(lock, cache),
-            |_, _| Ok(()),
-            &HashSet::new(),
         )
     }
 
-    /// One-step settlement with live observers: fetches refreshed observations outside `state.lock`
-    /// while `reservation_ids` remain active, then under ONE `state.lock` acquisition publishes
-    /// the refreshed balances (or marks conflicted/missing consumed pools unknown), writes
-    /// `observe-cache.json`, and ONLY IF THAT SUCCEEDED releases `reservation_ids` in `slots.json`.
-    /// Returns the snapshot read directly from `observe-cache.json` under the lock after the write.
-    pub fn settle_refresh(
-        &self,
-        targets: &[PoolTarget],
-        consumed_pools: &[&str],
-        reservation_ids: &[String],
-        timeout_override: Option<u64>,
-        repo_root: Option<&Path>,
-    ) -> Result<ObservationSnapshot> {
-        let want: HashSet<String> = consumed_pools.iter().map(|s| (*s).to_owned()).collect();
-        caio::observe_with_hooks(
-            targets,
-            &self.state_dir,
-            |t| {
-                if want.contains(&t.pool) {
-                    0
-                } else {
-                    t.max_age_secs
+    /// What these reservations were taken for has ended. `limit_reached`: because the provider
+    /// said that nothing is left. Then the last reading is wrong, and becomes void before the slots
+    /// are free, so that nobody goes by it.
+    pub fn end(&self, reservation_ids: &[String], limit_reached: bool) -> Result<()> {
+        let lock = StateLock::acquire(&self.state_dir)?;
+        let mut cache = lock.load_cache()?;
+        let mut slots = load_file(&self.data_path())?;
+        let now = now_secs();
+        for r in &mut slots.reservations {
+            if r.runs() && reservation_ids.contains(&r.id) {
+                r.ended_at = Some(now);
+                if limit_reached && !r.unmetered {
+                    cache.mark_unknown(&r.pool, now);
                 }
-            },
-            timeout_override,
-            repo_root,
-            |lock, cache| self.reap_dead_with_cache(lock, cache),
-            |_lock, _cache| self.remove_reservations_locked(reservation_ids),
-            &want,
-        )
+            }
+        }
+        if limit_reached {
+            cache.schema_version = caio::CACHE_SCHEMA_VERSION;
+            lock.save_cache(&cache)?;
+        }
+        tidy(&mut slots.reservations, &cache, now);
+        save_file_atomic(&self.data_path(), &slots)
+    }
+
+    /// What these reservations were taken for never began: nothing was drawn, nothing stays.
+    pub fn give_back(&self, reservation_ids: &[String]) -> Result<()> {
+        let _lock = StateLock::acquire(&self.state_dir)?;
+        let mut slots = load_file(&self.data_path())?;
+        slots
+            .reservations
+            .retain(|r| !reservation_ids.contains(&r.id));
+        save_file_atomic(&self.data_path(), &slots)
     }
 
     /// Mark `offer_key` exhausted in `observe-cache.json` under `state.lock` until `until_epoch`,
@@ -840,287 +815,25 @@ impl Ledger {
         let lock = StateLock::acquire(&self.state_dir)?;
         let mut cache = lock.load_cache()?;
         cache.schema_version = caio::CACHE_SCHEMA_VERSION;
-        self.reap_dead_with_cache(&lock, &mut cache)?;
         for obs in observations {
             cache.publish_entry(obs.pool.clone(), cached_pool_from_observation(obs));
         }
         lock.save_cache(&cache)?;
         Ok(())
-    }
-
-    /// One-step settlement for caller-supplied observations (used by deterministic test callbacks):
-    /// under ONE `state.lock` acquisition, publishes `observations` (marking any missing
-    /// `consumed_pools` unknown), writes `observe-cache.json`, and ONLY IF THAT SUCCEEDED releases
-    /// `reservation_ids` from `slots.json`.
-    pub fn settle_observations(
-        &self,
-        observations: &[PoolObservation],
-        consumed_pools: &[&str],
-        reservation_ids: &[String],
-    ) -> Result<()> {
-        let lock = StateLock::acquire(&self.state_dir)?;
-        let mut cache = lock.load_cache()?;
-        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
-        let mut slots = load_file(&self.data_path())?;
-        let now = now_secs();
-        self.reap_dead_locked(&lock, &mut cache, &mut slots, now)?;
-
-        let mut published: HashSet<&str> = HashSet::new();
-        for obs in observations {
-            cache.publish_entry(obs.pool.clone(), cached_pool_from_observation(obs));
-            published.insert(obs.pool.as_str());
-        }
-        for &pool in consumed_pools {
-            if !published.contains(pool) {
-                cache.mark_unknown(pool, now);
-            }
-        }
-        // Write cache FIRST; if this fails, reservations are NOT released!
-        lock.save_cache(&cache)?;
-
-        if !reservation_ids.is_empty() {
-            let before = slots.reservations.len();
-            slots
-                .reservations
-                .retain(|r| !reservation_ids.iter().any(|id| id == &r.id));
-            if slots.reservations.len() < before {
-                save_file_atomic(&self.data_path(), &slots)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// One-step unknown settlement: under ONE `state.lock` acquisition, marks every pool in
-    /// `consumed_pools` unknown in `observe-cache.json` (incrementing per-pool `seq`), writes
-    /// `observe-cache.json`, and ONLY IF THAT SUCCEEDED releases `reservation_ids` in `slots.json`.
-    /// If writing `observe-cache.json` fails, `reservation_ids` stay in `slots.json`.
-    pub fn settle_unknown(
-        &self,
-        consumed_pools: &[&str],
-        reservation_ids: &[String],
-    ) -> Result<()> {
-        self.settle_unknown_with_cache_save(consumed_pools, reservation_ids, |lock, cache| {
-            lock.save_cache(cache)
-        })
-    }
-
-    fn settle_unknown_with_cache_save<F>(
-        &self,
-        consumed_pools: &[&str],
-        reservation_ids: &[String],
-        save_cache: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(&StateLock, &CacheFile) -> Result<()>,
-    {
-        let lock = StateLock::acquire(&self.state_dir)?;
-        let mut cache = lock.load_cache()?;
-        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
-        let mut slots = load_file(&self.data_path())?;
-        let now = now_secs();
-        self.reap_dead_locked(&lock, &mut cache, &mut slots, now)?;
-
-        for &pool in consumed_pools {
-            cache.mark_unknown(pool, now);
-        }
-        // Write cache FIRST; if this fails, reservations stay in `slots.json`.
-        save_cache(&lock, &cache)?;
-
-        if !reservation_ids.is_empty() {
-            let before = slots.reservations.len();
-            slots
-                .reservations
-                .retain(|r| !reservation_ids.iter().any(|id| id == &r.id));
-            if slots.reservations.len() < before {
-                save_file_atomic(&self.data_path(), &slots)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn remove_reservations_locked(&self, reservation_ids: &[String]) -> Result<()> {
-        if reservation_ids.is_empty() || !self.data_path().try_exists()? {
-            return Ok(());
-        }
-        let mut slots = load_file(&self.data_path())?;
-        let before = slots.reservations.len();
-        slots
-            .reservations
-            .retain(|r| !reservation_ids.iter().any(|id| id == &r.id));
-        if slots.reservations.len() < before {
-            save_file_atomic(&self.data_path(), &slots)?;
-        }
-        Ok(())
-    }
-
-    /// Read-only dry-run check of whether a take would succeed right now (never mutates disk).
-    pub fn preview_take(&self, req: &TakeRequest) -> Result<SlotPlan> {
-        let now = now_secs();
-        let (cache, snapshot) = match StateLock::acquire_if_dir_exists(&self.state_dir)? {
-            Some(lock) => {
-                let cache = lock.load_cache()?;
-                let slots = if self.data_path().try_exists()? {
-                    load_file(&self.data_path())?
-                } else {
-                    LedgerFile::default()
-                };
-                let exhausted_offers = cache.exhausted_offers.clone();
-                (
-                    cache,
-                    LedgerSnapshot {
-                        reservations: slots.reservations,
-                        exhausted_offers,
-                    },
-                )
-            }
-            None => (CacheFile::empty(), LedgerSnapshot::default()),
-        };
-        let res_state = snapshot.pool_state(&req.pool);
-        let reserved = res_state.active_units;
-        if let Err(e) = validate_request(req) {
-            return Ok(SlotPlan {
-                pool: req.pool.clone(),
-                units: req.units,
-                holder: req.holder.clone(),
-                available: 0.0,
-                reserved,
-                protected_reserve: req.protected_reserve,
-                spendable: 0.0,
-                allowed: false,
-                reason: Some(e.to_string()),
-            });
-        }
-        if !req.unmetered && res_state.has_dead_holder {
-            return Ok(SlotPlan {
-                pool: req.pool.clone(),
-                units: req.units,
-                holder: req.holder.clone(),
-                available: 0.0,
-                reserved,
-                protected_reserve: req.protected_reserve,
-                spendable: 0.0,
-                allowed: false,
-                reason: Some(
-                    SlotError::UnknownCapacity {
-                        pool: req.pool.clone(),
-                        reason: "unsettled reservation of dead holder".into(),
-                    }
-                    .to_string(),
-                ),
-            });
-        }
-        let available = match resolve_available_from_cache(req, &cache, now) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(SlotPlan {
-                    pool: req.pool.clone(),
-                    units: req.units,
-                    holder: req.holder.clone(),
-                    available: 0.0,
-                    reserved,
-                    protected_reserve: req.protected_reserve,
-                    spendable: 0.0,
-                    allowed: false,
-                    reason: Some(e.to_string()),
-                });
-            }
-        };
-        let spendable = (available - reserved - req.protected_reserve).max(0.0);
-        if let Some(ex) = snapshot.offer_exhausted(&req.offer_key, now) {
-            return Ok(SlotPlan {
-                pool: req.pool.clone(),
-                units: req.units,
-                holder: req.holder.clone(),
-                available,
-                reserved,
-                protected_reserve: req.protected_reserve,
-                spendable,
-                allowed: false,
-                reason: Some(
-                    SlotError::OfferExhausted {
-                        offer_key: req.offer_key.clone(),
-                        until_epoch: ex.until_epoch,
-                        reason: ex.reason,
-                    }
-                    .to_string(),
-                ),
-            });
-        }
-        if let Err(err) = check_floors_from_cache(std::slice::from_ref(req), &cache) {
-            return Ok(SlotPlan {
-                pool: req.pool.clone(),
-                units: req.units,
-                holder: req.holder.clone(),
-                available,
-                reserved,
-                protected_reserve: req.protected_reserve,
-                spendable,
-                allowed: false,
-                reason: Some(err.to_string()),
-            });
-        }
-        if snapshot.is_offer_busy(&req.offer_key, req.lanes) {
-            let active = snapshot.offer_lane_count(&req.offer_key);
-            return Ok(SlotPlan {
-                pool: req.pool.clone(),
-                units: req.units,
-                holder: req.holder.clone(),
-                available,
-                reserved,
-                protected_reserve: req.protected_reserve,
-                spendable,
-                allowed: false,
-                reason: Some(
-                    SlotError::BusyLanes {
-                        offer_key: req.offer_key.clone(),
-                        lanes: req.lanes,
-                        active,
-                    }
-                    .to_string(),
-                ),
-            });
-        }
-        let allowed =
-            available > 0.0 && available - reserved - req.units >= req.protected_reserve - EPS;
-        let reason = (!allowed).then(|| {
-            SlotError::BelowProtectedReserve {
-                pool: req.pool.clone(),
-                available,
-                reserved,
-                requested: req.units,
-                protected_reserve: req.protected_reserve,
-                spendable,
-            }
-            .to_string()
-        });
-        Ok(SlotPlan {
-            pool: req.pool.clone(),
-            units: req.units,
-            holder: req.holder.clone(),
-            available,
-            reserved,
-            protected_reserve: req.protected_reserve,
-            spendable,
-            allowed,
-            reason,
-        })
     }
 
     /// Read-only snapshot of all reservations and active offer exhaustions under ONE `state.lock`
-    /// acquisition. Never creates `state_dir`, never reaps dead holders, and never mutates disk.
+    /// acquisition. Never creates `state_dir` and never mutates disk.
     pub fn snapshot_readonly(&self) -> Result<LedgerSnapshot> {
         let Some(lock) = StateLock::acquire_if_dir_exists(&self.state_dir)? else {
             return Ok(LedgerSnapshot::default());
         };
-        let reservations = if self.data_path().try_exists()? {
-            load_file(&self.data_path())?.reservations
-        } else {
-            Vec::new()
-        };
-        let exhausted_offers = lock.load_cache()?.exhausted_offers;
+        let cache = lock.load_cache()?;
+        let mut reservations = load_file(&self.data_path())?.reservations;
+        tidy(&mut reservations, &cache, now_secs());
         Ok(LedgerSnapshot {
             reservations,
-            exhausted_offers,
+            exhausted_offers: cache.exhausted_offers,
         })
     }
 
@@ -1129,138 +842,94 @@ impl Ledger {
         Ok(self.snapshot_readonly()?.pool_state(pool))
     }
 
-    /// Sum of live reserved units for `pool` (read-only; never creates the state directory).
+    /// Sum of the units off `pool` (read-only; never creates the state directory).
     pub fn active_reserved(&self, pool: &str) -> Result<f64> {
         Ok(self.pool_reservation_state(pool)?.active_units)
     }
 
-    /// Explicitly release a single reservation by its own id under `state.lock`.
-    ///
-    /// Explicit release IS a settlement: in the same lock step, BEFORE `slots.json` changes, the
-    /// released pool (plus any pools of dead holders reaped at the same time) is marked unknown in
-    /// `observe-cache.json`. If writing `observe-cache.json` fails, `slots.json` is untouched and
-    /// an error is returned.
+    /// Say of a single reservation, by its own id, that what it was held for has ended. False: no
+    /// such slot is held.
     pub fn release_by_id(&self, id: &str) -> Result<bool> {
-        self.release_by_id_with_cache_save(id, |lock, cache| lock.save_cache(cache))
+        let held = self.list(None)?.iter().any(|r| r.id == id);
+        if held {
+            self.end(&[id.to_owned()], false)?;
+        }
+        Ok(held)
     }
 
-    fn release_by_id_with_cache_save<F>(&self, id: &str, save_cache: F) -> Result<bool>
-    where
-        F: FnOnce(&StateLock, &CacheFile) -> Result<()>,
-    {
-        let lock = StateLock::acquire(&self.state_dir)?;
-        let mut slots = load_file(&self.data_path())?;
-        let now = now_secs();
-
-        let mut keep = Vec::with_capacity(slots.reservations.len());
-        let mut unknown_pools: Vec<String> = Vec::new();
-        let mut seen_unknown: HashSet<String> = HashSet::new();
-        let mut removed = false;
-
-        for res in slots.reservations.drain(..) {
-            let is_target = res.id == id;
-            let alive = is_reservation_alive(&res);
-            if is_target || !alive {
-                if is_target {
-                    removed = true;
-                }
-                if seen_unknown.insert(res.pool.clone()) {
-                    unknown_pools.push(res.pool);
-                }
-            } else {
-                keep.push(res);
-            }
-        }
-
-        if unknown_pools.is_empty() {
-            slots.reservations = keep;
-            return Ok(false);
-        }
-
-        let mut cache = lock.load_cache()?;
-        cache.schema_version = caio::CACHE_SCHEMA_VERSION;
-        for pool in &unknown_pools {
-            cache.mark_unknown(pool, now);
-        }
-        // Persist unknown markers FIRST; if this fails, leave `slots.json` intact on disk.
-        save_cache(&lock, &cache)?;
-
-        slots.reservations = keep;
-        save_file_atomic(&self.data_path(), &slots)?;
-        Ok(removed)
-    }
-
-    /// Release reservations for `(pool, holder)` ONLY when their holder process (and harness
-    /// process group) is gone. Refuses with an error if any matching reservation is still alive.
-    ///
-    /// In the same `state.lock` step, BEFORE `slots.json` changes, every released/reaped pool is
-    /// marked unknown in `observe-cache.json`.
+    /// The slots of `(pool, holder)` whose holder process (and harness process group) is gone have
+    /// ended; returns their ids. Refuses with an error if any of them is still alive.
     pub fn release_by_holder(&self, pool: &str, holder: &str) -> Result<Vec<String>> {
         let lock = StateLock::acquire(&self.state_dir)?;
-        let mut slots = load_file(&self.data_path())?;
-        let now = now_secs();
-
-        let mut keep = Vec::with_capacity(slots.reservations.len());
-        let mut unknown_pools: Vec<String> = Vec::new();
-        let mut seen_unknown: HashSet<String> = HashSet::new();
-        let mut removed = Vec::new();
-        let mut has_live_match = false;
-
-        for res in slots.reservations.drain(..) {
-            let matches = res.pool == pool && res.holder == holder;
-            if is_reservation_alive(&res) {
-                if matches {
-                    has_live_match = true;
-                }
-                keep.push(res);
-            } else {
-                if matches {
-                    removed.push(res.id);
-                }
-                if seen_unknown.insert(res.pool.clone()) {
-                    unknown_pools.push(res.pool);
-                }
-            }
-        }
-
-        if !unknown_pools.is_empty() {
-            let mut cache = lock.load_cache()?;
-            cache.schema_version = caio::CACHE_SCHEMA_VERSION;
-            for p in &unknown_pools {
-                cache.mark_unknown(p, now);
-            }
-            // Persist unknown markers FIRST; if this fails, leave `slots.json` intact on disk.
-            lock.save_cache(&cache)?;
-
-            slots.reservations = keep;
-            save_file_atomic(&self.data_path(), &slots)?;
-        } else {
-            slots.reservations = keep;
-        }
-
-        if has_live_match {
+        let before = load_file(&self.data_path())?.reservations;
+        let after = self.load(&lock, &lock.load_cache()?, now_secs())?;
+        let (alive, gone): (Vec<Reservation>, Vec<Reservation>) = before
+            .into_iter()
+            .filter(|r| r.runs() && r.pool == pool && r.holder == holder)
+            .partition(|r| after.reservations.iter().any(|a| a.runs() && a.id == r.id));
+        if !alive.is_empty() {
             bail!(
                 "refused to release live reservation for {pool}/{holder} by pool/holder; use --id with the reservation id"
             );
         }
-        Ok(removed)
+        Ok(gone.into_iter().map(|r| r.id).collect())
     }
 
-    /// Reap dead holders (marking their pools unknown first) and return remaining live
-    /// reservations (optionally filtered by pool).
+    /// The slots that are held (optionally filtered by pool).
     pub fn list(&self, pool: Option<&str>) -> Result<Vec<Reservation>> {
         if !self.data_path().try_exists()? {
             return Ok(Vec::new());
         }
         let lock = StateLock::acquire(&self.state_dir)?;
-        let mut slots = load_file(&self.data_path())?;
-        self.reap_dead_if_any(&lock, &mut slots, now_secs())?;
+        let slots = self.load(&lock, &lock.load_cache()?, now_secs())?;
         Ok(slots
             .reservations
             .into_iter()
-            .filter(|r| pool.is_none_or(|p| r.pool == p))
+            .filter(|r| r.runs() && pool.is_none_or(|p| r.pool == p))
             .collect())
     }
+}
+
+/// Bring `reservations` up to `now`: what nobody holds any more has ended, and what ended is
+/// forgotten once the reading of its pool was asked for later. Returns whether anything changed.
+///
+/// A reading of the same second still counts as one of before: too much taken off is a slot too
+/// few for some minutes, too little is a reserve crossed.
+fn tidy(reservations: &mut Vec<Reservation>, cache: &CacheFile, now: u64) -> bool {
+    let mut changed = false;
+    reservations.retain_mut(|r| {
+        if r.runs() && !is_reservation_alive(r) {
+            r.ended_at = Some(now);
+            changed = true;
+        }
+        let Some(ended) = r.ended_at else { return true };
+        let reading = cache.entries.get(&r.pool);
+        let stays = !r.unmetered && reading.is_some_and(|o| o.observed_epoch <= ended);
+        changed |= !stays;
+        stays
+    });
+    changed
+}
+
+/// Whether the reading `kept` of a pool still tells what is left of it, so that nobody has to ask
+/// the plan. It does for `max_age_secs` (but no longer than `take` would accept it), or until what
+/// `ended` since might have used up a tenth of what was free: how much a run draws is a guess, and
+/// near the reserve a wrong one matters.
+fn still_tells(t: &PoolTarget, kept: &CachedPool, ended: f64, now: u64, max_age_secs: u64) -> bool {
+    let age = now.saturating_sub(kept.observed_epoch);
+    if max_age_secs == 0 || age > max_age_secs.min(t.max_age_secs) {
+        return false;
+    }
+    if kept.status == ObservationStatus::Error {
+        return age <= FAILED_SECS;
+    }
+    // A window that began anew has more in it than the reading says.
+    let refilled = |at: Option<u64>| at.is_some_and(|at| at <= now);
+    if kept.windows.iter().any(|w| refilled(w.resets_at_epoch)) {
+        return false;
+    }
+    binding_left(&kept.windows)
+        .is_none_or(|left| ended <= (left - t.protected_reserve).max(0.0) / 10.0)
 }
 
 fn resolve_available_from_cache(
@@ -1446,58 +1115,40 @@ fn lane_identity(r: &Reservation) -> LaneIdentity {
     }
 }
 
-/// The ONE lane-counting function, used by admission (`take_many`, under `state.lock`),
-/// `preview_take`, and matching (`LedgerSnapshot::offer_lane_count`): distinct live
-/// reservation identities holding `offer_key`, across every pool. A multi-pool attempt
-/// shares one identity across its pools and therefore counts once.
-fn active_lane_count_slice(reservations: &[Reservation], offer_key: &str) -> u32 {
-    let mut seen: HashSet<LaneIdentity> = HashSet::new();
-    for r in reservations.iter().filter(|r| r.offer_key == offer_key) {
-        if is_reservation_alive(r) {
-            seen.insert(lane_identity(r));
-        }
-    }
-    seen.len() as u32
+/// The ONE lane-counting function, used by admission (`take_many`, under `state.lock`) and matching
+/// (`LedgerSnapshot::offer_lane_count`): distinct identities that hold `offer_key`, across every
+/// pool. A multi-pool attempt shares one identity across its pools and therefore counts once.
+fn lanes_in_use(reservations: &[Reservation], offer_key: &str) -> u32 {
+    let held = reservations
+        .iter()
+        .filter(|r| r.runs() && r.offer_key == offer_key);
+    held.map(lane_identity).collect::<HashSet<_>>().len() as u32
 }
 
-/// The ONE notion of "busy" shared by admission (`take_many`), `preview_take`, and matching
-/// (`LedgerSnapshot::is_offer_busy`): true iff `lanes > 0` and live lane holders >= `lanes`.
-pub fn is_offer_lanes_busy(reservations: &[Reservation], offer_key: &str, lanes: u32) -> bool {
-    lanes > 0 && active_lane_count_slice(reservations, offer_key) >= lanes
-}
-
-/// Live lanes in use by one offer (`account/model/access`). Same counting code as admission:
-/// lanes belong to the offer, balances to the pool.
-pub fn offer_lane_count(offer_key: &str, reservations: &[Reservation]) -> u32 {
-    active_lane_count_slice(reservations, offer_key)
+/// Units off `pool`: of the slots on it, and of what ended since its last reading.
+fn units_off(reservations: &[Reservation], pool: &str) -> f64 {
+    let here = reservations.iter().filter(|r| r.pool == pool);
+    here.map(|r| r.units).sum()
 }
 
 fn summarize_pool_reservations_slice(
     reservations: &[Reservation],
     pool: &str,
 ) -> PoolReservationState {
-    let mut active_units = 0.0;
-    let mut has_dead_holder = false;
     let mut offers: Vec<&str> = Vec::new();
-    for r in reservations.iter().filter(|r| r.pool == pool) {
-        if is_reservation_alive(r) {
-            active_units += r.units;
-            if !r.offer_key.is_empty() && !offers.contains(&r.offer_key.as_str()) {
-                offers.push(r.offer_key.as_str());
-            }
-        } else {
-            has_dead_holder = true;
+    for r in reservations.iter().filter(|r| r.runs() && r.pool == pool) {
+        if !r.offer_key.is_empty() && !offers.contains(&r.offer_key.as_str()) {
+            offers.push(r.offer_key.as_str());
         }
     }
     // Pool-level lane total is the sum of per-offer lanes on this pool (informational only;
-    // admission and matching always count per offer via `active_lane_count_slice`).
+    // admission and matching always count per offer via `lanes_in_use`).
     let active_lanes = offers
         .iter()
-        .map(|key| active_lane_count_slice(reservations, key))
+        .map(|key| lanes_in_use(reservations, key))
         .sum();
     PoolReservationState {
-        active_units,
-        has_dead_holder,
+        active_units: units_off(reservations, pool),
         active_lanes,
     }
 }
@@ -1515,14 +1166,6 @@ fn generate_reservation_id(granted_at: u64, seq: u64) -> Result<String> {
         let _ = write!(&mut hex, "{b:02x}");
     }
     Ok(format!("s-{granted_at}-{seq}-{hex}"))
-}
-
-fn active_units(file: &LedgerFile, pool: &str) -> f64 {
-    file.reservations
-        .iter()
-        .filter(|r| r.pool == pool)
-        .map(|r| r.units)
-        .sum()
 }
 
 fn load_file(path: &Path) -> Result<LedgerFile> {
@@ -1578,7 +1221,7 @@ fn save_file_atomic(path: &Path, data: &LedgerFile) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caio::{CachedPool, ObserverConfig, ObserverKind, ParsedWindow};
+    use caio::{ObserverConfig, ObserverKind, ParsedWindow};
     use std::process::Command;
     use std::sync::{Arc, Barrier, mpsc};
     use std::thread;
@@ -1623,6 +1266,13 @@ mod tests {
         }
     }
 
+    fn granted(ledger: &Ledger, req: &TakeRequest) -> Vec<String> {
+        match ledger.take(req).unwrap() {
+            TakeOutcome::Granted(r) => vec![r.id],
+            TakeOutcome::Refused(why) => panic!("{why}"),
+        }
+    }
+
     #[test]
     fn enforces_protected_reserve_boundary() {
         let dir = tempfile::tempdir().unwrap();
@@ -1642,43 +1292,190 @@ mod tests {
     }
 
     #[test]
-    fn release_frees_capacity() {
+    fn what_ended_stays_off_the_pool_until_a_reading_that_was_asked_for_later() {
         let dir = tempfile::tempdir().unwrap();
-        seed_cache(dir.path(), "p", 100.0, 100);
         let ledger = Ledger::new(dir.path().to_path_buf());
-        let TakeOutcome::Granted(r1) = ledger
-            .take_with_clock(&req("p", 40.0, "w1"), || 100)
-            .unwrap()
-        else {
-            panic!("expected grant");
+        seed_cache(dir.path(), "p", 100.0, now_secs());
+        let fits = |units| {
+            let outcome = ledger.take(&req("p", units, "w2")).unwrap();
+            match outcome {
+                TakeOutcome::Granted(r) => {
+                    ledger.give_back(&[r.id]).unwrap();
+                    true
+                }
+                TakeOutcome::Refused(SlotError::BelowProtectedReserve { .. }) => false,
+                TakeOutcome::Refused(other) => panic!("{other}"),
+            }
         };
-        let TakeOutcome::Granted(_r2) = ledger
-            .take_with_clock(&req("p", 30.0, "w2"), || 100)
-            .unwrap()
-        else {
-            panic!("expected grant");
+        // 100 less 30 in reserve.
+        let ids = granted(&ledger, &req("p", 40.0, "w1"));
+        assert!(fits(30.0) && !fits(31.0));
+        ledger.end(&ids, false).unwrap();
+        assert!(ledger.list(None).unwrap().is_empty(), "nobody holds it");
+        assert!(fits(30.0) && !fits(31.0));
+        // Asked for before it ended, or in the same second: it may not know of it.
+        seed_cache(dir.path(), "p", 100.0, now_secs() - 5);
+        assert!(fits(30.0) && !fits(31.0));
+        seed_cache(dir.path(), "p", 95.0, now_secs() + 1);
+        assert!(fits(65.0) && !fits(66.0));
+        assert_eq!(ledger.active_reserved("p").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn what_never_began_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        seed_cache(dir.path(), "p", 100.0, now_secs());
+        let ids = granted(&ledger, &req("p", 40.0, "w1"));
+        ledger.give_back(&ids).unwrap();
+        assert_eq!(ledger.active_reserved("p").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_pool_without_a_limit_keeps_nothing_of_what_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        // Read once, long ago: such a pool has nothing to ask.
+        seed_cache(dir.path(), "free", 0.0, now_secs());
+        let free = TakeRequest {
+            unmetered: true,
+            ..req("free", 60.0, "w")
         };
-        assert!(matches!(
-            ledger
-                .take_with_clock(&req("p", 10.0, "w3"), || 100)
-                .unwrap(),
-            TakeOutcome::Refused(SlotError::BelowProtectedReserve { .. })
+        for _ in 0..3 {
+            ledger.end(&granted(&ledger, &free), false).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_limit_that_was_reached_makes_the_last_reading_void() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path().to_path_buf());
+        seed_cache(dir.path(), "p", 100.0, now_secs());
+        let ids = granted(&ledger, &req("p", 1.0, "w1"));
+        ledger.end(&ids, true).unwrap();
+        let next = ledger.take(&req("p", 1.0, "w2")).unwrap();
+        assert!(
+            matches!(
+                next,
+                TakeOutcome::Refused(SlotError::UnknownCapacity { .. })
+            ),
+            "{next:?}"
+        );
+    }
+
+    #[test]
+    fn a_run_that_ends_while_somebody_asks_is_not_forgotten_by_that_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_path_buf();
+        let ledger = Ledger::new(state.clone());
+        let [asked, go_on] = ["asked", "go-on"].map(|name| dir.path().join(name));
+        let says = |left: u8, wait: &str| PoolTarget {
+            account: "acc".into(),
+            vendor: "v".into(),
+            pool: "p".into(),
+            unit: "percent".into(),
+            capacity: 100.0,
+            protected_reserve: 30.0,
+            max_age_secs: 900,
+            observer: ObserverConfig {
+                kind: ObserverKind::AgyUsage,
+                provider: None,
+                group: Some("G".into()),
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("{wait} printf 'G\\tWeekly Limit Remaining\\t{left}%%\\t\\n'"),
+                ],
+                timeout_secs: 30,
+            },
+        };
+        seed_cache(&state, "p", 100.0, now_secs());
+        let ids = granted(&ledger, &req("p", 40.0, "w1"));
+
+        let slow = says(
+            90,
+            &format!(
+                ": > {}; while [ ! -f {} ]; do sleep 0.02; done;",
+                asked.display(),
+                go_on.display()
+            ),
+        );
+        let asking = Ledger::new(state.clone());
+        let look = thread::spawn(move || asking.observe_all(&[slow], 0, None, None).unwrap());
+        while !asked.exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        ledger.end(&ids, false).unwrap();
+        std::fs::write(&go_on, "").unwrap();
+
+        // The one who asked gets what it asked for, and the units stay off it.
+        assert_eq!(look.join().unwrap().pools[0].left, Some(90.0));
+        assert_eq!(ledger.active_reserved("p").unwrap(), 40.0);
+        thread::sleep(Duration::from_millis(1100));
+        ledger.observe_all(&[says(80, "")], 0, None, None).unwrap();
+        assert_eq!(ledger.active_reserved("p").unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_reading_serves_until_time_a_refill_or_what_ended_make_it_doubtful() {
+        let now = 10_000;
+        let target = PoolTarget {
+            account: "acc".into(),
+            vendor: "v".into(),
+            pool: "p".into(),
+            unit: "percent".into(),
+            capacity: 100.0,
+            protected_reserve: 10.0,
+            max_age_secs: 900,
+            observer: ObserverConfig {
+                kind: ObserverKind::None,
+                provider: None,
+                group: None,
+                argv: vec![],
+                timeout_secs: 1,
+            },
+        };
+        let kept = |left: Option<f64>, age: u64, resets_at_epoch: Option<u64>| CachedPool {
+            seq: 1,
+            observed_epoch: now - age,
+            source: ObserverKind::AgyUsage,
+            status: ObservationStatus::Ok,
+            windows: vec![ParsedWindow {
+                meter: None,
+                left,
+                resets_at_epoch,
+            }],
+            error: None,
+        };
+        let serves = |kept: &CachedPool, ended| still_tells(&target, kept, ended, now, 300);
+
+        assert!(serves(&kept(Some(50.0), 300, None), 0.0));
+        assert!(!serves(&kept(Some(50.0), 301, None), 0.0));
+        // Forty are free: four may have gone.
+        assert!(serves(&kept(Some(50.0), 9, None), 4.0));
+        assert!(!serves(&kept(Some(50.0), 9, None), 5.0));
+        // Near the reserve each run counts, and what is used up stays used up.
+        assert!(!serves(&kept(Some(15.0), 9, None), 1.0));
+        assert!(serves(&kept(Some(5.0), 9, None), 0.0));
+        assert!(serves(&kept(Some(5.0), 9, Some(now + 1)), 0.0));
+        assert!(!serves(&kept(Some(5.0), 9, Some(now)), 0.0));
+        // A plan that did not answer is asked again after a minute.
+        let failed = |age| CachedPool {
+            status: ObservationStatus::Error,
+            windows: vec![],
+            ..kept(None, age, None)
+        };
+        assert!(serves(&failed(60), 0.0) && !serves(&failed(61), 0.0));
+        assert!(!still_tells(
+            &target,
+            &kept(Some(50.0), 0, None),
+            0.0,
+            now,
+            0
         ));
-        assert!(ledger.release_by_id(&r1.id).unwrap());
-        // Explicit release settles the released pool unknown until refreshed.
-        assert!(matches!(
-            ledger
-                .take_with_clock(&req("p", 40.0, "w3"), || 101)
-                .unwrap(),
-            TakeOutcome::Refused(SlotError::UnknownCapacity { .. })
-        ));
-        seed_cache(dir.path(), "p", 100.0, 101);
-        let TakeOutcome::Granted(_) = ledger
-            .take_with_clock(&req("p", 40.0, "w3"), || 101)
-            .unwrap()
-        else {
-            panic!("expected grant after release + fresh observation");
-        };
+        // `take` would refuse it as too old.
+        let old = kept(Some(50.0), 901, None);
+        assert!(!still_tells(&target, &old, 0.0, now, 9_000));
     }
 
     #[test]
@@ -1745,17 +1542,6 @@ mod tests {
         assert_eq!(list[1].acquired_at, 500);
         assert_eq!(ledger.active_reserved("p1").unwrap(), 10.0);
         assert_eq!(ledger.active_reserved("p2").unwrap(), 20.0);
-    }
-
-    #[test]
-    fn preview_take_does_not_mutate_ledger() {
-        let dir = tempfile::tempdir().unwrap();
-        seed_cache(dir.path(), "p", 100.0, now_secs());
-        let ledger = Ledger::new(dir.path().to_path_buf());
-        let plan = ledger.preview_take(&req("p", 50.0, "w")).unwrap();
-        assert!(plan.allowed);
-        assert!((plan.spendable - 70.0).abs() < 1e-9);
-        assert!(ledger.list(None).unwrap().is_empty());
     }
 
     #[test]
@@ -1826,12 +1612,10 @@ mod tests {
     }
 
     #[test]
-    fn reservation_never_expires_while_holder_lives_and_dead_holder_marks_pool_unknown() {
-        // Finding H2 regression:
+    fn a_slot_never_expires_while_its_holder_lives_and_has_ended_when_it_dies() {
         // 1. A reservation does NOT expire by time while its holder process lives (even 24h later).
-        // 2. When a holder process dies without settling, reaping its reservation marks its pool
-        //    unknown in observe-cache.json until the next successful observation.
-        // 3. A stale proc_start_time (simulating PID reuse) is treated as dead and reaped.
+        // 2. A holder that dies has ended: its units stay off the pool until the next reading.
+        // 3. A stale proc_start_time (simulating PID reuse) is treated as dead.
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().to_path_buf();
         let ledger = Ledger::new(state.clone());
@@ -1862,7 +1646,7 @@ mod tests {
         assert_eq!(ledger.list(Some("live-pool")).unwrap().len(), 1);
         assert!(ledger.release_by_id(&res_live.id).unwrap());
 
-        // Part 2: Spawn a real child process, grant it a reservation, then kill it unsettled.
+        // Part 2: Spawn a real child process, grant it a reservation, then kill it.
         seed_cache(&state, "crash-pool", 80.0, now_secs());
         let mut child = Command::new("sh")
             .args(["-c", "sleep 60"])
@@ -1876,54 +1660,26 @@ mod tests {
         };
         assert_eq!(ledger.list(Some("crash-pool")).unwrap().len(), 1);
 
-        // Kill and wait on the child without settling its reservation.
         child.kill().unwrap();
         let _ = child.wait();
         assert!(!is_process_alive(child_proc));
 
-        // Next take MUST reap the dead reservation, mark crash-pool unknown, and REFUSE!
-        let after_crash = ledger.take(&req("crash-pool", 1.0, "next-worker")).unwrap();
+        // 80 less 30 in reserve and the 10 of the dead one.
+        let after_crash = ledger.take(&req("crash-pool", 41.0, "next")).unwrap();
         assert!(
             matches!(
                 after_crash,
-                TakeOutcome::Refused(SlotError::UnknownCapacity { ref pool, .. }) if pool == "crash-pool"
+                TakeOutcome::Refused(SlotError::BelowProtectedReserve { reserved: 10.0, .. })
             ),
-            "dead unsettled holder must make pool unknown until next observation, got {after_crash:?}"
+            "{after_crash:?}"
         );
         assert!(ledger.list(Some("crash-pool")).unwrap().is_empty());
-        let cached = caio::read_cached_pool(&state, "crash-pool", now_secs())
-            .unwrap()
-            .expect("unknown marker must be persisted");
-        assert_eq!(cached.status, ObservationStatus::Error);
-        assert_eq!(cached.left, None);
-
-        // Next successful observation restores crash-pool so subsequent takes succeed again.
-        let target = PoolTarget {
-            account: "acc".into(),
-            vendor: "v".into(),
-            pool: "crash-pool".into(),
-            unit: "percent".into(),
-            capacity: 100.0,
-            protected_reserve: 30.0,
-            max_age_secs: 900,
-            observer: ObserverConfig {
-                kind: ObserverKind::AgyUsage,
-                provider: None,
-                group: Some("G".into()),
-                argv: vec![
-                    "sh".into(),
-                    "-c".into(),
-                    "printf 'G\\tW\\t60%%\\t2026-12-27T00:00:00Z\\n'".into(),
-                ],
-                timeout_secs: 10,
-            },
-        };
-        let snap = ledger.observe_all(&[target], 0, None, None).unwrap();
-        assert_eq!(snap.pools[0].left, Some(60.0));
-        assert!(matches!(
-            ledger.take(&req("crash-pool", 10.0, "recovered")).unwrap(),
-            TakeOutcome::Granted(_)
-        ));
+        // When it ended is kept from the first look on. Taken anew at each look, it would always be
+        // later than the last reading, and the units would stay off the pool for good.
+        let slots = std::fs::read_to_string(state.join("slots.json")).unwrap();
+        assert!(slots.contains("\"ended_at\""), "{slots}");
+        seed_cache(&state, "crash-pool", 75.0, now_secs() + 1);
+        assert_eq!(ledger.active_reserved("crash-pool").unwrap(), 0.0);
 
         // Part 3: PID reuse check — current live PID paired with a mismatched start_time is dead.
         let reused = HolderProcess {
@@ -1934,12 +1690,9 @@ mod tests {
     }
 
     #[test]
-    fn paused_second_taker_cannot_spend_obsolete_balance_after_settlement() {
-        // Finding H3 regression:
-        // 26 units left, 25 protected reserve, two takers of 1 unit each.
-        // Taker 2 reads the initial balance (26), pauses BEFORE acquiring state.lock while Taker 1
-        // takes 1 unit, settles the cache to 25, and releases its reservation.
-        // Taker 2 resumes and tries to take 1 unit -> MUST be refused (exactly 1 grant total).
+    fn a_paused_taker_cannot_spend_what_another_has_used_up() {
+        // 26 left, 25 in reserve, two takers of 1 unit each. The second one reads 26, and pauses
+        // before it takes the lock, while the first takes its unit, runs and ends.
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().to_path_buf();
         seed_cache(&state, "p", 26.0, now_secs());
@@ -1967,176 +1720,81 @@ mod tests {
         // Wait until Taker 2 has read 26.0 and is paused before locking.
         read_rx.recv().unwrap();
 
-        // Taker 1 takes 1 unit, settles balance to 25.0, and releases its reservation in one step.
         let ledger1 = Ledger::new(state.clone());
         let mut r1 = req("p", 1.0, "taker-1");
         r1.protected_reserve = 25.0;
-        let t1_outcome = ledger1.take(&r1).unwrap();
-        let TakeOutcome::Granted(res1) = t1_outcome else {
-            panic!("expected Taker 1 to be granted, got {t1_outcome:?}");
-        };
-        let settled_obs = PoolObservation {
-            account: "acc".into(),
-            vendor: "v".into(),
-            pool: "p".into(),
-            unit: "percent".into(),
-            capacity: 100.0,
-            protected_reserve: 25.0,
-            left: Some(25.0),
-            resets_at: None,
-            observed_at: caio::time::format_rfc3339(now_secs()),
-            age_secs: 0,
-            source: "agy-usage".into(),
-            status: ObservationStatus::Ok,
-            windows: vec![],
-            error: None,
-        };
-        ledger1
-            .settle_observations(&[settled_obs], &["p"], &[res1.id])
-            .unwrap();
+        ledger1.end(&granted(&ledger1, &r1), false).unwrap();
         assert!(ledger1.list(Some("p")).unwrap().is_empty());
 
-        // Resume Taker 2: MUST be refused because state.lock reads the newest balance (25.0).
         resume_tx.send(()).unwrap();
         let t2_outcome = taker2.join().unwrap();
         assert!(
             matches!(
                 t2_outcome,
-                TakeOutcome::Refused(SlotError::BelowProtectedReserve { available, .. })
-                    if (available - 25.0).abs() < 1e-9
+                TakeOutcome::Refused(SlotError::BelowProtectedReserve { reserved: 1.0, .. })
             ),
-            "paused Taker 2 must see settled balance 25.0 and be refused; got {t2_outcome:?}"
+            "{t2_outcome:?}"
         );
     }
 
     #[test]
-    fn settle_keeps_reservation_when_cache_write_fails() {
-        // Finding 7 & H2 regression: if observe-cache.json cannot be written during settlement
-        // (neither refreshed balance nor unknown marker), settlement MUST return Err AND keep
-        // the reservation in slots.json.
+    fn a_slot_stays_taken_where_it_cannot_be_written_that_the_reading_is_void() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().to_path_buf();
         seed_cache(&state, "p", 50.0, now_secs());
-
         let ledger = Ledger::new(state.clone());
-        let TakeOutcome::Granted(res) = ledger.take(&req("p", 5.0, "worker")).unwrap() else {
-            panic!("expected grant");
+        let ids = granted(&ledger, &req("p", 5.0, "w"));
+        // Nothing can be written in the place of a folder that is not empty.
+        let cache = caio::cache_path(&state);
+        let kept = std::fs::read(&cache).unwrap();
+        let block = |on: bool| {
+            if on {
+                std::fs::remove_file(&cache).unwrap();
+                std::fs::create_dir_all(cache.join("x")).unwrap();
+            } else {
+                std::fs::remove_dir_all(&cache).unwrap();
+                std::fs::write(&cache, &kept).unwrap();
+            }
         };
-
-        let mut save_called = false;
-        let err = ledger
-            .settle_unknown_with_cache_save(
-                &["p"],
-                std::slice::from_ref(&res.id),
-                |_lock, _cache| {
-                    save_called = true;
-                    bail!("injected observe-cache.json write failure")
-                },
-            )
-            .unwrap_err();
-        assert!(
-            save_called,
-            "load_cache must succeed before save_cache fails"
-        );
-        assert!(
-            format!("{err:#}").contains("observe-cache.json"),
-            "unexpected error: {err:#}"
-        );
-
-        // Reservation MUST still be present in slots.json!
-        let active = ledger.list(Some("p")).unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].id, res.id);
+        block(true);
+        assert!(ledger.end(&ids, true).is_err());
+        block(false);
+        assert_eq!(ledger.list(Some("p")).unwrap()[0].id, ids[0]);
     }
 
     #[test]
-    fn explicit_release_settles_unknown_keeps_on_cache_error_and_blocks_live_holder_release() {
-        // B1 regression:
-        // 1. Explicit release by id marks the pool unknown BEFORE modifying slots.json (preventing
-        //    re-spending the pre-release balance).
-        // 2. If observe-cache.json cannot be written, release_by_id returns Err and leaves the
-        //    reservation intact.
-        // 3. release_by_holder refuses while the holder process lives, and succeeds (marking the
-        //    pool unknown first) once the holder process is gone.
+    fn a_slot_is_released_by_its_id_or_when_its_holder_is_gone() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().to_path_buf();
         let ledger = Ledger::new(state.clone());
+        seed_cache(&state, "p", 80.0, now_secs());
+        let ids = granted(&ledger, &req("p", 10.0, "w"));
 
-        // 1. 26 left, reserve 25 -> take 1, release by id -> pool marked unknown, second take refused.
-        seed_cache(&state, "p", 26.0, now_secs());
-        let mut r = req("p", 1.0, "cai-run:a1");
-        r.protected_reserve = 25.0;
-        let TakeOutcome::Granted(res1) = ledger.take(&r).unwrap() else {
-            panic!("expected first grant");
-        };
-
-        // Live holder release by (pool, holder) MUST fail and keep reservation!
-        let err = ledger.release_by_holder("p", "cai-run:a1").unwrap_err();
+        // By the name of its holder only once that one is gone.
+        let err = ledger.release_by_holder("p", "w").unwrap_err();
         assert!(format!("{err:#}").contains("live reservation"), "{err:#}");
         assert_eq!(ledger.list(Some("p")).unwrap().len(), 1);
-
-        // Explicit release by id marks pool unknown and removes reservation.
-        assert!(ledger.release_by_id(&res1.id).unwrap());
+        assert!(ledger.release_by_id(&ids[0]).unwrap());
+        assert!(!ledger.release_by_id(&ids[0]).unwrap(), "it is no more");
         assert!(ledger.list(Some("p")).unwrap().is_empty());
-        let cached = caio::read_cached_pool(&state, "p", now_secs())
-            .unwrap()
-            .expect("unknown marker must be written");
-        assert_eq!(cached.status, ObservationStatus::Error);
-        assert_eq!(cached.left, None);
-        assert!(matches!(
-            ledger.take(&r).unwrap(),
-            TakeOutcome::Refused(SlotError::UnknownCapacity { .. })
-        ));
 
-        // 2. Cache write failure during release_by_id must return Err and keep reservation.
-        seed_cache(&state, "p-fail", 50.0, now_secs());
-        let TakeOutcome::Granted(res_fail) = ledger.take(&req("p-fail", 5.0, "w")).unwrap() else {
-            panic!("expected grant");
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let gone = TakeRequest {
+            process: HolderProcess::for_pid(child.id()).unwrap(),
+            ..req("p", 10.0, "gone")
         };
-        let mut save_called = false;
-        assert!(
-            ledger
-                .release_by_id_with_cache_save(&res_fail.id, |_lock, _cache| {
-                    save_called = true;
-                    bail!("injected observe-cache.json write failure")
-                })
-                .is_err()
-        );
-        assert!(
-            save_called,
-            "load_cache must succeed before save_cache fails"
-        );
-        assert_eq!(ledger.list(Some("p-fail")).unwrap().len(), 1);
-
-        // 3. Dead holder release by (pool, holder) succeeds and marks its pool unknown.
-        seed_cache(&state, "p-dead", 80.0, now_secs());
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 60"])
-            .spawn()
-            .expect("spawn dead-to-be child");
-        let child_proc = HolderProcess::for_pid(child.id()).unwrap();
-        let mut r_dead = req("p-dead", 10.0, "dead-holder");
-        r_dead.process = child_proc;
-        let TakeOutcome::Granted(res_dead) = ledger.take(&r_dead).unwrap() else {
-            panic!("expected grant for child");
-        };
+        let ids = granted(&ledger, &gone);
         child.kill().unwrap();
-        let _ = child.wait();
-        assert!(!is_process_alive(child_proc));
-
-        let released = ledger.release_by_holder("p-dead", "dead-holder").unwrap();
-        assert_eq!(released, vec![res_dead.id]);
-        let cached_dead = caio::read_cached_pool(&state, "p-dead", now_secs())
-            .unwrap()
-            .expect("unknown marker must be written");
-        assert_eq!(cached_dead.status, ObservationStatus::Error);
-        assert_eq!(cached_dead.left, None);
+        child.wait().unwrap();
+        assert_eq!(ledger.release_by_holder("p", "gone").unwrap(), ids);
+        assert!(ledger.release_by_holder("p", "gone").unwrap().is_empty());
+        // Whoever held them has used something up.
+        assert_eq!(ledger.active_reserved("p").unwrap(), 20.0);
     }
 
     #[test]
-    fn reservation_with_live_harness_pgid_is_not_reaped_after_holder_dies() {
-        // B2 ledger regression: a reservation that records a harness process group MUST NOT be
-        // reaped while any process in that group lives, even after the holder (cai) process dies.
+    fn a_slot_does_not_end_while_the_harness_of_a_dead_holder_runs() {
+        // The harness goes on drawing from the plan when `cai` was killed.
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().to_path_buf();
         let ledger = Ledger::new(state.clone());
@@ -2171,7 +1829,6 @@ mod tests {
         assert!(!is_process_alive(holder_proc));
         assert!(is_pgid_alive(pgid));
 
-        // Reservation MUST NOT be reaped while harness_pgid lives!
         let active = ledger.list(Some("p")).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].harness_pgid, Some(pgid));
@@ -2184,20 +1841,10 @@ mod tests {
             TakeOutcome::Refused(SlotError::BelowProtectedReserve { .. })
         ));
 
-        // Now kill harness process group; once gone, reservation is reaped & pool marked unknown.
         harness_child.kill().unwrap();
         let _ = harness_child.wait();
         assert!(!is_pgid_alive(pgid));
-
-        assert!(matches!(
-            ledger.take(&comp).unwrap(),
-            TakeOutcome::Refused(SlotError::UnknownCapacity { .. })
-        ));
         assert!(ledger.list(Some("p")).unwrap().is_empty());
-        let cached = caio::read_cached_pool(&state, "p", now_secs())
-            .unwrap()
-            .expect("unknown marker must be persisted");
-        assert_eq!(cached.status, ObservationStatus::Error);
     }
 
     #[test]
@@ -2244,9 +1891,7 @@ mod tests {
         assert_eq!(ledger.pool_reservation_state("p1").unwrap().active_lanes, 1);
         assert_eq!(ledger.pool_reservation_state("p2").unwrap().active_lanes, 1);
         let ids: Vec<String> = grants.into_iter().map(|r| r.id).collect();
-        ledger.settle_unknown(&["p1", "p2"], &ids).unwrap();
-        seed_cache(dir.path(), "p1", 100.0, now_secs());
-        seed_cache(dir.path(), "p2", 100.0, now_secs());
+        ledger.end(&ids, false).unwrap();
         let retry = ledger.take_many(&[mk("p1", "h2"), mk("p2", "h2")]).unwrap();
         let TakeManyOutcome::Granted(retry_grants) = retry else {
             panic!("released lane must be reusable: {retry:?}");
@@ -2300,11 +1945,11 @@ mod tests {
         let TakeOutcome::Granted(res2) = two else {
             panic!("second take must grant: {two:?}");
         };
-        let mut r1_no_idx = res1.clone();
-        let mut r2_no_idx = res2.clone();
-        r1_no_idx.lane_index = None;
-        r2_no_idx.lane_index = None;
-        assert_eq!(offer_lane_count("acc/m1/a1", &[r1_no_idx, r2_no_idx]), 2);
+        let without_index = [res1.clone(), res2].map(|r| Reservation {
+            lane_index: None,
+            ..r
+        });
+        assert_eq!(lanes_in_use(&without_index, "acc/m1/a1"), 2);
         let three = ledger.take(&mk(p3, "o-one")).unwrap();
         assert!(
             matches!(
@@ -2321,8 +1966,7 @@ mod tests {
         let raw = std::fs::read_to_string(dir.path().join("slots.json")).unwrap();
         assert!(raw.contains("\"order_id\": \"o-one\""), "{raw}");
         // Releasing the first reservation frees its lane for the third process.
-        ledger.settle_unknown(&["p1"], &[res1.id]).unwrap();
-        seed_cache(dir.path(), "p1", 100.0, now_secs());
+        ledger.end(&[res1.id], false).unwrap();
         let retry = ledger.take(&mk(p3, "o-one")).unwrap();
         assert!(
             matches!(retry, TakeOutcome::Granted(_)),
@@ -2335,7 +1979,7 @@ mod tests {
     }
 
     #[test]
-    fn sibling_offers_on_shared_pool_have_independent_lanes_and_preview_checks_lanes() {
+    fn sibling_offers_on_a_shared_pool_have_lanes_of_their_own() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::new(dir.path().to_path_buf());
         let proc = HolderProcess::current().unwrap();
@@ -2358,23 +2002,14 @@ mod tests {
             .take(&mk("freellmapi-main/auto/claude-fla", "o-1"))
             .unwrap();
         assert!(matches!(r1, TakeOutcome::Granted(_)));
-        // Same offer is busy in both preview_take and take:
-        let prev_busy = ledger
-            .preview_take(&mk("freellmapi-main/auto/claude-fla", "o-2"))
+        let busy = ledger
+            .take(&mk("freellmapi-main/auto/claude-fla", "o-2"))
             .unwrap();
-        assert!(!prev_busy.allowed, "preview_take must refuse busy offer");
         assert!(
-            prev_busy
-                .reason
-                .as_deref()
-                .is_some_and(|s| s.contains("busy")),
-            "{prev_busy:?}"
+            matches!(busy, TakeOutcome::Refused(SlotError::BusyLanes { .. })),
+            "{busy:?}"
         );
         // Sibling offer on the SAME shared pool is NOT busy and succeeds:
-        let prev_sib = ledger
-            .preview_take(&mk("freellmapi-main/free-router/claude-fla", "o-2"))
-            .unwrap();
-        assert!(prev_sib.allowed, "sibling offer must have its own lane");
         let r2 = ledger
             .take(&mk("freellmapi-main/free-router/claude-fla", "o-2"))
             .unwrap();
@@ -2384,100 +2019,6 @@ mod tests {
         assert!(snap.is_offer_busy("freellmapi-main/auto/claude-fla", 1));
         assert!(snap.is_offer_busy("freellmapi-main/free-router/claude-fla", 1));
         assert!(!snap.is_offer_busy("freellmapi-main/kilo-auto/claude-fla", 1));
-    }
-
-    #[test]
-    fn concurrent_settle_refresh_on_same_pool_does_not_poison_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().to_path_buf();
-        let ledger = Ledger::new(state.clone());
-        seed_cache(&state, "acc/shared", 90.0, now_secs());
-
-        let mut kids: Vec<std::process::Child> = Vec::new();
-        let mut res_ids = Vec::new();
-        for i in 0..3 {
-            let kid = Command::new("sleep").arg("300").spawn().unwrap();
-            let kp = HolderProcess::for_pid(kid.id()).unwrap();
-            kids.push(kid);
-            let TakeOutcome::Granted(r) = ledger
-                .take(&TakeRequest {
-                    pool: "acc/shared".into(),
-                    units: 1.0,
-                    holder: format!("w{i}"),
-                    capacity: 100.0,
-                    protected_reserve: 0.0,
-                    max_age_secs: 900,
-                    unmetered: false,
-                    process: kp,
-                    offer_key: "acc/m1/a1".into(),
-                    lanes: 4,
-                    order_id: format!("o-{i}"),
-                    attempt: 1,
-                    floors: Vec::new(),
-                })
-                .unwrap()
-            else {
-                panic!("expected grant {i}");
-            };
-            res_ids.push(r.id);
-        }
-
-        let target = PoolTarget {
-            account: "acc".into(),
-            vendor: "v".into(),
-            pool: "acc/shared".into(),
-            unit: "percent".into(),
-            capacity: 100.0,
-            protected_reserve: 0.0,
-            max_age_secs: 900,
-            observer: ObserverConfig {
-                kind: ObserverKind::AgyUsage,
-                provider: None,
-                group: Some("G".into()),
-                argv: vec![
-                    "sh".into(),
-                    "-c".into(),
-                    "sleep 0.12; printf 'G\\tWeekly Limit Remaining\\t80%%\\t2099-01-01T00:00:00Z\\n'".into(),
-                ],
-                timeout_secs: 30,
-            },
-        };
-
-        let barrier = Arc::new(Barrier::new(3));
-        let handles: Vec<_> = res_ids
-            .into_iter()
-            .map(|rid| {
-                let s = state.clone();
-                let t = target.clone();
-                let b = Arc::clone(&barrier);
-                thread::spawn(move || {
-                    let l = Ledger::new(s);
-                    b.wait();
-                    l.settle_refresh(&[t], &["acc/shared"], &[rid], None, None)
-                })
-            })
-            .collect();
-
-        for h in handles {
-            let snap = h.join().unwrap().expect("settle_refresh should succeed");
-            assert_eq!(snap.pools[0].status, ObservationStatus::Ok);
-        }
-
-        for mut kid in kids {
-            let _ = kid.kill();
-            let _ = kid.wait();
-        }
-
-        assert!(ledger.list(Some("acc/shared")).unwrap().is_empty());
-        let cached = caio::read_cached_pool(&state, "acc/shared", now_secs())
-            .unwrap()
-            .expect("cached pool must exist");
-        assert_eq!(
-            cached.status,
-            ObservationStatus::Ok,
-            "concurrent settle_refresh poisoned cache: {cached:?}"
-        );
-        assert_eq!(cached.left, Some(80.0));
     }
 
     #[test]
@@ -2560,104 +2101,6 @@ mod tests {
         leader.wait().unwrap();
         drop(held);
         assert!(alive, "a running member was not seen");
-    }
-
-    #[test]
-    fn concurrent_observe_all_during_settle_refresh_does_not_poison_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().to_path_buf();
-        let started = dir.path().join("settle_started");
-        let release = dir.path().join("settle_release");
-        let ledger = Ledger::new(state.clone());
-        seed_cache(&state, "acc/shared", 90.0, now_secs());
-
-        let TakeOutcome::Granted(res) = ledger.take(&req("acc/shared", 1.0, "w1")).unwrap() else {
-            panic!("expected grant");
-        };
-
-        let state_bg = state.clone();
-        let started_bg = started.clone();
-        let release_bg = release.clone();
-        let rid = res.id.clone();
-        let worker = thread::spawn(move || {
-            let l = Ledger::new(state_bg);
-            let t = PoolTarget {
-                account: "acc".into(),
-                vendor: "v".into(),
-                pool: "acc/shared".into(),
-                unit: "percent".into(),
-                capacity: 100.0,
-                protected_reserve: 0.0,
-                max_age_secs: 900,
-                observer: ObserverConfig {
-                    kind: ObserverKind::AgyUsage,
-                    provider: None,
-                    group: Some("G".into()),
-                    argv: vec![
-                        "sh".into(),
-                        "-c".into(),
-                        format!(
-                            "if [ ! -f {} ]; then : > {}; while [ ! -f {} ]; do sleep 0.02; done; fi; printf 'G\\tWeekly Limit Remaining\\t75%%\\t2099-01-01T00:00:00Z\\n'",
-                            release_bg.display(),
-                            started_bg.display(),
-                            release_bg.display(),
-                        ),
-                    ],
-                    timeout_secs: 30,
-                },
-            };
-            l.settle_refresh(&[t], &["acc/shared"], &[rid], None, None)
-        });
-
-        let wait_deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while !started.exists() && std::time::Instant::now() < wait_deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(started.exists(), "settle_refresh did not start observer");
-
-        // Bump seq mid-fetch via a concurrent observe_all.
-        let t_fast = PoolTarget {
-            account: "acc".into(),
-            vendor: "v".into(),
-            pool: "acc/shared".into(),
-            unit: "percent".into(),
-            capacity: 100.0,
-            protected_reserve: 0.0,
-            max_age_secs: 900,
-            observer: ObserverConfig {
-                kind: ObserverKind::AgyUsage,
-                provider: None,
-                group: Some("G".into()),
-                argv: vec![
-                    "sh".into(),
-                    "-c".into(),
-                    "printf 'G\\tWeekly Limit Remaining\\t78%%\\t2099-01-01T00:00:00Z\\n'".into(),
-                ],
-                timeout_secs: 30,
-            },
-        };
-        let obs_snap = ledger.observe_all(&[t_fast], 0, None, None).unwrap();
-        assert_eq!(obs_snap.pools[0].left, Some(78.0));
-
-        // Release attempt 1 so settle_refresh hits the deterministic seq conflict and retries.
-        std::fs::write(&release, "go").unwrap();
-
-        let settle_snap = worker.join().unwrap().expect("settle_refresh must succeed");
-        assert_eq!(
-            settle_snap.pools[0].status,
-            ObservationStatus::Ok,
-            "settle_refresh poisoned cache on seq conflict: {settle_snap:?}"
-        );
-        assert!(ledger.list(Some("acc/shared")).unwrap().is_empty());
-        let cached = caio::read_cached_pool(&state, "acc/shared", now_secs())
-            .unwrap()
-            .expect("cached pool must exist");
-        assert_eq!(
-            cached.status,
-            ObservationStatus::Ok,
-            "cached pool must stay ok after retry: {cached:?}"
-        );
-        assert_eq!(cached.left, Some(75.0));
     }
 
     fn lane_req(order_id: &str, pool: &str) -> TakeRequest {
